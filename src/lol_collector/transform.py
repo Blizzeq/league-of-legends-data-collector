@@ -130,9 +130,8 @@ def _frame_at(timeline: Json | None, minute: int) -> Json | None:
     if not timeline:
         return None
     target = minute * 60_000
-    frame: Json
     for frame in timeline.get("info", {}).get("frames", []):
-        if frame.get("timestamp", 0) >= target:
+        if isinstance(frame, dict) and frame.get("timestamp", 0) >= target:
             return frame
     return None
 
