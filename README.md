@@ -129,7 +129,7 @@ lol-collector report [--player "Name#TAG"] [--patch X.Y] [--queue ranked-solo] [
 
 The report is written to `reports/lol-report-<date>.xlsx` unless `-o` is given.
 `--patch` takes the values listed by `lol-collector info`. Win rates are coloured
-on a red–grey–blue scale centred on 50%. Champions and matchups with fewer than
+on a red-grey-blue scale centred on 50%. Champions and matchups with fewer than
 `--min-games` games are left out, since a 70% win rate over five games says very
 little.
 
@@ -190,9 +190,9 @@ costs one more regional request for the match list (one per queue).
 
 | Mode | Bottleneck | Approximate speed with a development key |
 |---|---|---|
-| Default | up to 20 platform requests per match | 2–3 matches per minute |
-| `--no-rank --no-mastery` | 2 regional requests per match plus match lists | 15–20 matches per minute |
-| `--no-rank --no-mastery --no-timeline` | 1 regional request per match plus match lists | 25–35 matches per minute |
+| Default | up to 20 platform requests per match | 2-3 matches per minute |
+| `--no-rank --no-mastery` | 2 regional requests per match plus match lists | 15-20 matches per minute |
+| `--no-rank --no-mastery --no-timeline` | 1 regional request per match plus match lists | 25-35 matches per minute |
 
 The figures are estimates from these request counts and the 50 requests per minute
 a development key allows on each routing value; match-list overhead depends on how
