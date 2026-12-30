@@ -299,6 +299,8 @@ class FakeRiot:
     fail_500_times: int = 0
     truncate_times: int = 0
     reject_key: bool = False
+    forbidden: set[str] = field(default_factory=set)  # match IDs answered with 403
+    broken: set[str] = field(default_factory=set)  # match IDs answered with 400
     requests: list[str] = field(default_factory=list)
 
     def app(self) -> web.Application:
@@ -357,6 +359,10 @@ class FakeRiot:
                 if parts[3] == "matches" and parts[4] == "by-puuid":
                     return self._match_ids(request, parts[5])
                 match_id = parts[4]
+                if match_id in self.forbidden:
+                    return self._json({}, 403)
+                if match_id in self.broken:
+                    return self._json({}, 400)
                 if match_id not in w.matches:
                     return self._json({}, 404)
                 if len(parts) > 5 and parts[5] == "timeline":

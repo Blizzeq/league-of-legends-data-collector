@@ -72,6 +72,7 @@ class RateLimiter:
         self._clock = clock
         self._margin = margin
         self._blocked_until = 0.0
+        self._recent: deque[float] = deque(maxlen=1_000)  # requests, for windows learned later
         self._windows: dict[Window, _SlidingWindow] = {}
         self.set_limits(windows)
 
@@ -87,6 +88,8 @@ class RateLimiter:
         self._windows = {}
         for limit, seconds in new:
             window = _SlidingWindow(limit, seconds)
+            if not old:
+                window.stamps = deque(self._recent)
             # Carry over history from a window of the same length so a limit change
             # does not reset the budget already spent.
             for (_, old_seconds), old_window in old.items():
@@ -94,6 +97,19 @@ class RateLimiter:
                     window.stamps = deque(old_window.stamps)
                     break
             self._windows[(limit, seconds)] = window
+
+    def sync_counts(self, counts: Iterable[Window]) -> None:
+        """Adopt the usage Riot reports, e.g. ``X-App-Rate-Limit-Count: 1:1,87:120``.
+
+        It is higher than the local log right after a restart or when another program
+        shares the key. The missing requests are dated now, the cautious assumption.
+        """
+        now = self._clock()
+        for used, seconds in counts:
+            for (_, window_seconds), window in self._windows.items():
+                if window_seconds == seconds:
+                    window.wait_time(now)  # drops expired entries
+                    window.stamps.extend([now] * (used - len(window.stamps)))
 
     def block_for(self, seconds: float) -> None:
         self._blocked_until = max(self._blocked_until, self._clock() + seconds)
@@ -106,6 +122,7 @@ class RateLimiter:
         return wait
 
     def record(self, now: float) -> None:
+        self._recent.append(now)
         for window in self._windows.values():
             window.stamps.append(now)
 

@@ -9,6 +9,8 @@ from typing import Any
 
 import pandas as pd
 
+from ..static_data import ARENA_QUEUES
+
 TIER_ORDER = [
     "IRON",
     "BRONZE",
@@ -39,6 +41,7 @@ class Dataset:
     teams: pd.DataFrame
     items: pd.DataFrame
     champions: pd.DataFrame = field(default_factory=pd.DataFrame)
+    minutes: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     @property
     def matches(self) -> int:
@@ -54,7 +57,8 @@ def filter_dataset(data: Dataset, patches: list[str], queues: list[int]) -> Data
             mask &= frame["queue_id"].isin(queues)
         return frame[mask.fillna(False)].reset_index(drop=True)
 
-    return Dataset(keep(data.participants), keep(data.teams), data.items, data.champions)
+    minutes = data.minutes if data.minutes.empty else keep(data.minutes)
+    return Dataset(keep(data.participants), keep(data.teams), data.items, data.champions, minutes)
 
 
 def champion_names(data: Dataset) -> dict[int, str]:
@@ -85,7 +89,7 @@ def with_canonical_names(data: Dataset) -> Dataset:
     if names and not p.empty:
         mapped = p["champion_id"].map(names).astype("string")
         p["champion_name"] = mapped.fillna(p["champion_name"])
-    return Dataset(p, data.teams, data.items, data.champions)
+    return Dataset(p, data.teams, data.items, data.champions, data.minutes)
 
 
 def wilson_interval(wins: float, games: float, z: float = 1.96) -> tuple[float, float]:
@@ -133,9 +137,10 @@ def _patch_key(patch: str) -> tuple[int, ...]:
 
 def games_per_patch(data: Dataset) -> pd.DataFrame:
     matches = data.participants.drop_duplicates("match_id")
-    counts = matches.groupby("patch").size().rename("games").reset_index()
-    counts["order"] = counts["patch"].map(_patch_key)
-    return counts.sort_values("order").drop(columns="order").reset_index(drop=True)
+    counts = matches.groupby("patch").size()
+    # Sorted in Python: Arrow-backed strings cannot be mapped to tuples and compared.
+    patches = sorted((str(p) for p in counts.index), key=_patch_key)
+    return pd.DataFrame({"patch": patches, "games": [int(counts[p]) for p in patches]})
 
 
 def duration_histogram(data: Dataset, bin_minutes: int = 5) -> pd.DataFrame:
@@ -159,17 +164,21 @@ def _most_common(series: pd.Series) -> Any:
     return modes.iloc[0] if not modes.empty else None
 
 
-def _ban_counts(teams: pd.DataFrame, names: dict[int, str]) -> pd.Series:
-    if "ban_ids" in teams and teams["ban_ids"].notna().any():
-        ids = teams["ban_ids"].dropna().astype(str).str.split(",").explode()
-        ids = ids[ids.str.strip() != ""]
-        bans = ids.map(lambda i: names.get(int(i), f"Champion {i}"))
-    else:  # databases collected before ban_ids existed
-        bans = teams["bans"].dropna().astype(str).str.split(", ").explode()
-        bans = bans[bans != ""]
-    # A champion can be banned by both teams in the same match: count matches, not bans.
-    frame = pd.DataFrame({"match_id": teams.loc[bans.index, "match_id"], "champion": bans})
-    return frame.drop_duplicates().groupby("champion").size()
+def _ban_rates(teams: pd.DataFrame, names: dict[int, str]) -> pd.Series:
+    """Share of matches with a ban phase in which each champion was banned."""
+    pairs: set[tuple[str, str]] = set()
+    for match_id, ids, text in zip(teams["match_id"], teams["ban_ids"], teams["bans"], strict=True):
+        if pd.notna(ids):
+            banned = [names.get(int(i), f"Champion {i}") for i in str(ids).split(",") if i]
+        elif pd.notna(text):  # rows collected before ban_ids existed
+            banned = str(text).split(", ")
+        else:
+            continue
+        # Both teams can ban the same champion: count matches, not bans.
+        pairs.update((str(match_id), champion) for champion in banned)
+    matches = len({match_id for match_id, _ in pairs})
+    counts = pd.Series([champion for _, champion in pairs], dtype=object).value_counts()
+    return counts / max(matches, 1)
 
 
 def _kda(kills: pd.Series, deaths: pd.Series, assists: pd.Series) -> pd.Series:
@@ -202,9 +211,9 @@ def champion_stats(data: Dataset, min_games: int) -> pd.DataFrame:
     intervals = [wilson_interval(w, g) for w, g in zip(stats["wins"], stats["games"], strict=True)]
     stats["win_rate_low"] = [lo for lo, _ in intervals]
     stats["win_rate_high"] = [hi for _, hi in intervals]
-    stats["pick_rate"] = stats["games"] / matches
-    bans = _ban_counts(data.teams, champion_names(data))
-    stats["ban_rate"] = bans.reindex(stats.index).fillna(0) / matches
+    stats["pick_rate"] = grouped["match_id"].nunique() / matches  # mirror picks count once
+    bans = _ban_rates(data.teams, champion_names(data))
+    stats["ban_rate"] = [float(bans.get(str(name), 0.0)) for name in stats.index]
     stats["kda"] = _kda(
         grouped["kills"].sum().astype(float),
         grouped["deaths"].sum().astype(float),
@@ -315,7 +324,9 @@ def tier_distribution(data: Dataset) -> pd.DataFrame:
 
 
 def objective_impact(data: Dataset) -> pd.DataFrame:
-    t = data.teams
+    # Only Summoner's Rift assigns roles; other maps report these objectives as zero.
+    p = data.participants
+    t = data.teams[data.teams["match_id"].isin(p.loc[p["position"].notna(), "match_id"])]
     rows = []
     for label, column in TEAM_OBJECTIVES.items():
         secured = t[t[column].fillna(False).astype(bool)]
@@ -334,7 +345,7 @@ def objective_impact(data: Dataset) -> pd.DataFrame:
     if with_enemy["dragons"].notna().any():
         more = with_enemy[with_enemy["dragons"] > with_enemy["dragons_enemy"]]
         rows.append(_objective_row("More dragons", more, t, "dragons"))
-    if t["atakhan"].notna().any():
+    if (t["atakhan"].fillna(0) > 0).any():  # removed from the game in patch 16.1
         rows.append(_objective_row("Atakhan", t[t["atakhan"].fillna(0) > 0], t, "atakhan"))
     if t["gold_diff_at_15"].notna().any():
         # Timeline-based rows: only games with a 15:00 frame count (no soul before then).
@@ -380,7 +391,9 @@ def item_stats(data: Dataset, min_games: int) -> pd.DataFrame:
     p = data.participants
     if data.items.empty:
         return pd.DataFrame(columns=columns)
-    slots = [f"item{i}" for i in range(6)]
+    # Riot's policy rules out win rates for Arena items.
+    p = p[~p["queue_id"].isin(ARENA_QUEUES)]
+    slots = [*(f"item{i}" for i in range(6)), "role_bound_item"]
     long = p[["match_id", "participant_id", "win", *slots]].melt(
         id_vars=["match_id", "participant_id", "win"], value_name="item_id"
     )
@@ -419,7 +432,12 @@ class PlayerProfile:
 def player_profile(data: Dataset, player: str, window: int = 10) -> PlayerProfile | None:
     p = data.participants
     key = player.strip().lower()
-    mine = p[(p["riot_id"].str.lower() == key) | (p["puuid"] == player.strip())]
+    named = p[(p["riot_id"].str.lower() == key) | (p["puuid"] == player.strip())]
+    if named.empty:
+        return None
+    # Riot IDs change hands; the PUUID of the latest game under this name does not.
+    puuid = named.sort_values("game_start_utc")["puuid"].iloc[-1]
+    mine = p[p["puuid"] == puuid]
     mine = mine.dropna(subset=["game_start_utc"]).sort_values("game_start_utc")
     if mine.empty:
         return None

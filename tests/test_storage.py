@@ -48,6 +48,7 @@ def test_schema_creates_every_table(store: Store) -> None:
         "matches",
         "participants",
         "teams",
+        "minutes",
         "players",
         "rank_cache",
         "mastery_cache",
@@ -136,7 +137,7 @@ def test_save_match_stores_rows_and_compressed_raw_json(store: Store) -> None:
 
     store.save_match(match_row("EUW1_1"), participant_rows("EUW1_1"), raw=(match_json, None))
 
-    assert store.known_match_ids(["EUW1_1"]) == {"EUW1_1"}
+    assert store.processed(["EUW1_1"])["EUW1_1"].collected
     assert store.connection().execute("SELECT COUNT(*) FROM participants").fetchone() == (10,)
     blob, timeline = (
         store.connection()
@@ -154,22 +155,26 @@ def test_save_match_is_all_or_nothing(store: Store) -> None:
             match_row("EUW1_1"), participant_rows("EUW1_1"), raw=({"bad": {1, 2}}, None)
         )
 
-    assert store.known_match_ids(["EUW1_1"]) == set()
+    assert store.processed(["EUW1_1"]) == {}
     assert store.connection().execute("SELECT COUNT(*) FROM participants").fetchone() == (0,)
 
 
 def test_save_match_rejects_participant_without_primary_key(store: Store) -> None:
     with pytest.raises(sqlite3.IntegrityError):
         store.save_match(match_row("EUW1_9"), [{"match_id": "EUW1_9", "kills": 3}])
-    assert store.known_match_ids(["EUW1_9"]) == set()
+    assert store.processed(["EUW1_9"]) == {}
 
 
-def test_known_match_ids_includes_skipped_matches(store: Store) -> None:
+def test_processed_tells_collected_from_skipped_matches(store: Store) -> None:
     store.save_match(match_row("EUW1_1"))
     store.save_match(match_row("EUW1_2", status="skipped", skip_reason="ARAM"))
 
-    assert store.known_match_ids(["EUW1_1", "EUW1_2", "EUW1_3"]) == {"EUW1_1", "EUW1_2"}
-    assert store.known_match_ids([]) == set()
+    seen = store.processed(["EUW1_1", "EUW1_2", "EUW1_3"])
+    assert {m: (p.collected, p.reason) for m, p in seen.items()} == {
+        "EUW1_1": (True, None),
+        "EUW1_2": (False, "ARAM"),
+    }
+    assert store.processed([]) == {}
 
 
 @pytest.mark.parametrize(
@@ -306,3 +311,36 @@ def test_summary_of_empty_store(store: Store) -> None:
         "patches": [],
         "queues": {},
     }
+
+
+def test_players_are_queued_per_platform(store: Store) -> None:
+    store.add_seeds(["alice"], "EUW1")
+    store.add_seeds(["bob"], "KR")
+
+    assert store.next_player("KR") == ("bob", 0)
+    assert store.pending_players("EUW1") == 1
+
+
+def test_a_shorter_path_lowers_the_depth_of_a_queued_player(store: Store) -> None:
+    store.add_players(["alice"], depth=3)
+    store.add_players(["alice"], depth=1)
+
+    assert store.next_player(max_depth=1) == ("alice", 1)
+
+
+def test_database_from_version_2_0_gets_the_platform_column(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    with Store(path) as store:
+        store.add_seeds(["alice"])
+        store.connection().execute("ALTER TABLE players DROP COLUMN platform")
+        store.connection().commit()
+
+    with Store(path) as store:
+        assert store.next_player("EUW1") == ("alice", 0)
+
+
+def test_saving_a_match_again_drops_rows_it_no_longer_has(store: Store) -> None:
+    store.save_match(match_row("EUW1_1"), participant_rows("EUW1_1"))
+    store.save_match(match_row("EUW1_1"), participant_rows("EUW1_1")[:4])
+
+    assert store.connection().execute("SELECT COUNT(*) FROM participants").fetchone() == (4,)

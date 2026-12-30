@@ -7,11 +7,23 @@ import openpyxl
 import pandas as pd
 import pytest
 
-from lol_collector.report import ReportError, ReportOptions, build_report, load_dataset
+from lol_collector import demo
+from lol_collector.report import ReportError, ReportOptions, build_report
 from lol_collector.report import analytics as an
+from lol_collector.report.common import load_dataset
 from lol_collector.storage import Store
 
-SHEETS = ["Overview", "Champions", "Matchups", "Roles", "Objectives", "Items", "Data", "Glossary"]
+SHEETS = [
+    "Overview",
+    "Champions",
+    "Matchups",
+    "Roles",
+    "Objectives",
+    "Leads",
+    "Items",
+    "Data",
+    "Glossary",
+]
 
 PARTICIPANT_DEFAULTS: dict[str, Any] = {
     "puuid": None,
@@ -34,6 +46,7 @@ PARTICIPANT_DEFAULTS: dict[str, Any] = {
     "rank_snapshot_utc": pd.NaT,
 }
 TEAM_DEFAULTS: dict[str, Any] = {
+    "ban_ids": None,
     "team_id": 100,
     "win": False,
     "bans": None,
@@ -49,6 +62,9 @@ TEAM_DEFAULTS: dict[str, Any] = {
     "dragon_soul": None,
     "gold_diff_at_15": 0.0,
 }
+
+
+PATCHES = ("16.10", "16.2", "16.10")
 
 
 def _row(match: str, champion: str, win: bool, **extra: Any) -> dict[str, Any]:
@@ -242,7 +258,7 @@ def test_objective_impact_scores_the_team_that_secured_it(
     objective: str, games: int, occurs_in: float, win_rate: float
 ) -> None:
     data = _dataset(
-        [],
+        [_row(m, "Ahri", True) for m in ("m1", "m2", "m3")],
         teams=[
             {"match_id": "m1", "team_id": 100, "win": True, "first_tower": True, "dragons": 2},
             {"match_id": "m1", "team_id": 200, "win": False, "dragons": 1},
@@ -312,7 +328,7 @@ async def test_player_form_starts_at_the_first_game_result(collected_db: Path) -
 # --------------------------------------------------------------------- workbook
 
 
-async def test_workbook_has_the_seven_sheets_in_order(collected_db: Path, tmp_path: Path) -> None:
+async def test_workbook_has_the_sheets_in_order(collected_db: Path, tmp_path: Path) -> None:
     path = _build(collected_db, tmp_path / "report.xlsx", ReportOptions())
 
     assert _workbook(path).sheetnames == SHEETS
@@ -472,7 +488,9 @@ def test_gold_lead_share_counts_only_games_with_a_15_minute_frame() -> None:
             **{c: [None] * 4 for c in ["void_grubs", "dragons", "atakhan", "dragon_soul"]},
         }
     )
-    data = an.Dataset(pd.DataFrame({"match_id": ["M1", "M2"]}), teams, pd.DataFrame())
+    data = an.Dataset(
+        pd.DataFrame({"match_id": ["M1", "M2"], "position": ["TOP", "TOP"]}), teams, pd.DataFrame()
+    )
 
     impact = an.objective_impact(data).set_index("objective")
 
@@ -502,3 +520,37 @@ async def test_failed_build_keeps_the_previous_report(
 
     assert out.read_bytes() == before
     assert list(tmp_path.glob("*.partial")) == []
+
+
+def test_patches_are_ordered_by_number_with_arrow_strings() -> None:
+    """Pandas 3 stores text in Arrow when pyarrow is installed, which cannot sort tuples."""
+    pytest.importorskip("pyarrow")
+    data = _dataset([_row(f"m{i}", "Ahri", True, patch=p) for i, p in enumerate(PATCHES)])
+    data.participants["patch"] = data.participants["patch"].astype("string[pyarrow]")
+
+    assert an.games_per_patch(data)["patch"].tolist() == ["16.2", "16.10"]
+    assert an.games_per_patch(data)["games"].tolist() == [1, 2]
+
+
+def test_ban_rate_ignores_matches_without_a_ban_phase() -> None:
+    teams = [{"match_id": "m1", "ban_ids": "238", "bans": "Zed"}, {"match_id": "m2"}]
+    data = _dataset([_row("m1", "Zed", True), _row("m2", "Zed", False)], teams)
+    data = an.Dataset(
+        data.participants.assign(champion_id=238),
+        data.teams,
+        data.items,
+        pd.DataFrame({"champion_id": [238], "name": ["Zed"]}),
+    )
+    assert an.champion_stats(data, 1)["ban_rate"].tolist() == [1.0]
+
+
+def test_text_that_looks_like_a_formula_stays_text(tmp_path: Path) -> None:
+    out = tmp_path / "r.xlsx"
+    with Store(tmp_path / "d.sqlite3") as store:
+        demo.fill(store, 12)
+        store.connection().execute("UPDATE participants SET riot_id = '=1+1#EUW'")
+        store.connection().commit()
+        build_report(store, out, ReportOptions(min_games=1))
+
+    cells = [c for row in _workbook(out)["Data"].iter_rows() for c in row if c.value == "=1+1#EUW"]
+    assert cells and all(c.data_type == "s" for c in cells)

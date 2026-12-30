@@ -11,6 +11,7 @@ import json
 import sqlite3
 import zlib
 from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
@@ -23,6 +24,7 @@ PRIMARY_KEYS = {
     "matches": ("match_id",),
     "participants": ("match_id", "participant_id"),
     "teams": ("match_id", "team_id"),
+    "minutes": ("match_id", "minute"),
 }
 
 AUX_SCHEMA = """
@@ -30,7 +32,8 @@ CREATE TABLE IF NOT EXISTS players (
     puuid TEXT PRIMARY KEY,
     depth INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
-    added_at_utc TEXT NOT NULL
+    added_at_utc TEXT NOT NULL,
+    platform TEXT
 );
 CREATE INDEX IF NOT EXISTS players_pending ON players (status, depth);
 CREATE TABLE IF NOT EXISTS rank_cache (
@@ -61,6 +64,28 @@ CREATE TABLE IF NOT EXISTS items (
     completed INTEGER NOT NULL
 );
 """
+
+
+# Players a run may crawl. A NULL parameter means no restriction.
+IN_SCOPE = (
+    "(:platform IS NULL OR platform IS NULL OR platform = :platform)"
+    " AND (:max_depth IS NULL OR depth <= :max_depth)"
+)
+
+
+@dataclass(frozen=True)
+class ProcessedMatch:
+    """What an earlier run decided about a match."""
+
+    collected: bool
+    reason: str | None
+    duration_s: int | None
+    age: timedelta
+
+
+def _age(stamp: str) -> timedelta:
+    moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    return datetime.now(UTC) - moment
 
 
 def utc_now() -> str:
@@ -114,32 +139,77 @@ class Store:
                             f'ALTER TABLE {name} ADD COLUMN "{column.name}" {column.sql_type}'
                         )
             self._db.executescript(AUX_SCHEMA)
+            self._add_player_platform()
+
+    def _add_player_platform(self) -> None:
+        """Databases created before 2.1 did not record the platform of queued players."""
+        if any(row[1] == "platform" for row in self._db.execute("PRAGMA table_info(players)")):
+            return
+        self._db.execute("ALTER TABLE players ADD COLUMN platform TEXT")
+        platforms = self._db.execute(
+            "SELECT DISTINCT platform_id FROM matches WHERE platform_id IS NOT NULL LIMIT 2"
+        ).fetchall()
+        if len(platforms) == 1:  # otherwise unknown: such players match every platform
+            self._db.execute("UPDATE players SET platform = ?", platforms[0])
 
     # ------------------------------------------------------------- frontier
+    # A crawl only touches players of its own platform: PUUIDs of another region would
+    # come back with empty histories and be marked as done.
 
-    def add_seeds(self, puuids: Iterable[str]) -> None:
+    def add_seeds(self, puuids: Iterable[str], platform: str | None = None) -> None:
         """Queue seed players at depth 0, re-queueing them if they were crawled before."""
         now = utc_now()
         with self._db:
             self._db.executemany(
-                "INSERT INTO players (puuid, depth, status, added_at_utc)"
-                " VALUES (?, 0, 'pending', ?)"
-                " ON CONFLICT (puuid) DO UPDATE SET depth = 0, status = 'pending'",
-                [(p, now) for p in puuids],
+                "INSERT INTO players (puuid, depth, status, added_at_utc, platform)"
+                " VALUES (?, 0, 'pending', ?, ?) ON CONFLICT (puuid)"
+                " DO UPDATE SET depth = 0, status = 'pending', platform = excluded.platform",
+                [(p, now, platform) for p in puuids],
             )
 
-    def add_players(self, puuids: Iterable[str], depth: int) -> None:
+    def add_players(self, puuids: Iterable[str], depth: int, platform: str | None = None) -> None:
         now = utc_now()
         with self._db:
             self._db.executemany(
-                "INSERT OR IGNORE INTO players (puuid, depth, added_at_utc) VALUES (?, ?, ?)",
-                [(p, depth, now) for p in puuids],
+                "INSERT INTO players (puuid, depth, added_at_utc, platform) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (puuid) DO UPDATE SET depth = min(depth, excluded.depth)",
+                [(p, depth, now, platform) for p in puuids],
             )
 
-    def next_player(self) -> tuple[str, int] | None:
+    def players_in(self, match_ids: Iterable[str]) -> list[str]:
+        """Everyone who played in the given collected matches."""
+        puuids: dict[str, None] = {}
+        for match_id in match_ids:
+            rows = self._db.execute(
+                "SELECT puuid FROM participants WHERE match_id = ?", (match_id,)
+            )
+            puuids.update((r[0], None) for r in rows if r[0] and r[0] != "BOT")
+        return list(puuids)
+
+    def queue_unexpanded(self, platform: str, max_depth: int | None) -> None:
+        """Queue players of stored matches that an earlier, lower depth limit left out."""
+        with self._db:
+            self._db.execute(
+                "INSERT INTO players (puuid, depth, added_at_utc, platform)"
+                " SELECT new.puuid, min(known.depth) + 1, :now, :platform"
+                " FROM participants new"
+                " JOIN participants other ON other.match_id = new.match_id"
+                " JOIN players known ON known.puuid = other.puuid"
+                " WHERE new.puuid IS NOT NULL AND new.puuid NOT IN ('', 'BOT')"
+                " AND new.puuid NOT IN (SELECT puuid FROM players)"
+                " AND (known.platform IS NULL OR known.platform = :platform)"
+                " GROUP BY new.puuid"
+                " HAVING :max_depth IS NULL OR min(known.depth) < :max_depth",
+                {"now": utc_now(), "platform": platform, "max_depth": max_depth},
+            )
+
+    def next_player(
+        self, platform: str | None = None, max_depth: int | None = None
+    ) -> tuple[str, int] | None:
         row = self._db.execute(
-            "SELECT puuid, depth FROM players WHERE status = 'pending' "
-            "ORDER BY depth, rowid LIMIT 1"
+            f"SELECT puuid, depth FROM players WHERE status = 'pending' AND {IN_SCOPE} "
+            "ORDER BY depth, rowid LIMIT 1",
+            {"platform": platform, "max_depth": max_depth},
         ).fetchone()
         return (row[0], row[1]) if row else None
 
@@ -158,23 +228,31 @@ class Store:
                 "UPDATE players SET status = 'pending' WHERE status IN ('scheduled', 'retry')"
             )
 
-    def pending_players(self) -> int:
+    def pending_players(self, platform: str | None = None, max_depth: int | None = None) -> int:
         """Players not crawled yet, including those an interrupted run left unfinished."""
         return int(
-            self._db.execute("SELECT COUNT(*) FROM players WHERE status != 'done'").fetchone()[0]
+            self._db.execute(
+                f"SELECT COUNT(*) FROM players WHERE status != 'done' AND {IN_SCOPE}",
+                {"platform": platform, "max_depth": max_depth},
+            ).fetchone()[0]
         )
 
     # -------------------------------------------------------------- matches
 
-    def known_match_ids(self, match_ids: Iterable[str]) -> set[str]:
-        ids = list(match_ids)
-        if not ids:
-            return set()
-        placeholders = ",".join("?" * len(ids))
-        rows = self._db.execute(
-            f"SELECT match_id FROM matches WHERE match_id IN ({placeholders})", ids
-        )
-        return {r[0] for r in rows}
+    def processed(self, match_ids: Iterable[str]) -> dict[str, ProcessedMatch]:
+        """The stored outcome of the given matches; unseen ones are left out."""
+        found = {}
+        for match_id in match_ids:
+            row = self._db.execute(
+                "SELECT status, skip_reason, game_duration_s, collected_at_utc FROM matches"
+                " WHERE match_id = ?",
+                (match_id,),
+            ).fetchone()
+            if row:
+                found[match_id] = ProcessedMatch(
+                    row[0] == "collected", row[1], row[2], _age(row[3])
+                )
+        return found
 
     def _insert(self, table: str, rows: Iterable[dict[str, Any]]) -> None:
         names = [c.name for c in TABLES[table]]
@@ -187,13 +265,19 @@ class Store:
         match_row: dict[str, Any],
         participants: Sequence[dict[str, Any]] = (),
         teams: Sequence[dict[str, Any]] = (),
+        minutes: Sequence[dict[str, Any]] = (),
         raw: tuple[dict[str, Any], dict[str, Any] | None] | None = None,
     ) -> None:
         """Store a processed (or skipped) match atomically."""
         with self._db:
+            for table in ("participants", "teams", "minutes"):  # a rebuild may yield fewer rows
+                self._db.execute(
+                    f"DELETE FROM {table} WHERE match_id = ?", (match_row["match_id"],)
+                )
             self._insert("matches", [match_row])
             self._insert("participants", participants)
             self._insert("teams", teams)
+            self._insert("minutes", minutes)
             if raw is not None:
                 match_json, timeline_json = raw
                 self._db.execute(
@@ -209,6 +293,35 @@ class Store:
                     ),
                 )
 
+    def raw_match_ids(self) -> list[str]:
+        rows = self._db.execute("SELECT match_id FROM raw_matches ORDER BY match_id")
+        return [r[0] for r in rows]
+
+    def raw_match(self, match_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Match and timeline JSON stored by ``--keep-raw``."""
+        match_json, timeline_json = self._db.execute(
+            "SELECT match_json, timeline_json FROM raw_matches WHERE match_id = ?", (match_id,)
+        ).fetchone()
+        return (
+            json.loads(zlib.decompress(match_json)),
+            json.loads(zlib.decompress(timeline_json)) if timeline_json is not None else None,
+        )
+
+    def stored_values(self, match_id: str, columns: Sequence[str]) -> dict[int, dict[str, Any]]:
+        """Selected participant columns of one match, by participant ID."""
+        names = ", ".join(f'"{c}"' for c in columns)
+        rows = self._db.execute(
+            f"SELECT participant_id, {names} FROM participants WHERE match_id = ?", (match_id,)
+        )
+        return {row[0]: dict(zip(columns, row[1:], strict=True)) for row in rows}
+
+    def match_status(self, match_id: str) -> tuple[str, str] | None:
+        """``(status, collected_at_utc)`` of a processed match."""
+        row = self._db.execute(
+            "SELECT status, collected_at_utc FROM matches WHERE match_id = ?", (match_id,)
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
     # ---------------------------------------------------------------- caches
 
     def cached_rank(self, puuid: str, max_age: timedelta) -> tuple[list[Any], str] | None:
@@ -217,8 +330,7 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        fetched = datetime.strptime(row[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-        if datetime.now(UTC) - fetched > max_age:
+        if _age(row[1]) > max_age:
             return None
         return json.loads(row[0]), row[1]
 
@@ -239,8 +351,7 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        fetched = datetime.strptime(row[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-        if datetime.now(UTC) - fetched > max_age:
+        if _age(row[1]) > max_age:
             return None
         return json.loads(row[0]), row[1]
 

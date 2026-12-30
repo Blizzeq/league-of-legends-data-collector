@@ -1,18 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
 import pytest
-from fakeriot import World
+from aiohttp.test_utils import TestServer
+from fakeriot import FakeRiot, World
 
 from lol_collector import client as client_module
-from lol_collector.client import AuthenticationError
-from lol_collector.crawler import CrawlConfig, Crawler, CrawlStats, SeedError
+from lol_collector.client import AuthenticationError, RiotClient
+from lol_collector.crawler import CrawlConfig, Crawler, CrawlStats, SeedError, rebuild
+from lol_collector.static_data import StaticDataError
 from lol_collector.storage import Store
 
 if TYPE_CHECKING:
@@ -291,3 +296,134 @@ async def test_every_match_is_fetched_once(crawl: CrawlFn, fake_api: FakeApi) ->
         if "/lol/match/v5/matches/EUW1_" in path and not path.endswith("/timeline")
     ]
     assert len(detail_requests) == len(set(detail_requests))
+
+
+def _seed_match(world: World) -> str:
+    return next(m for m in world.player("p0").match_ids if m in collectable_ranked_ids(world))
+
+
+async def test_forbidden_match_is_skipped_and_the_crawl_goes_on(
+    crawl: CrawlFn, fake_api: FakeApi, world: World
+) -> None:
+    """Riot answers 403 for some modes although the key is fine (ARAM: Mayhem)."""
+    withheld = _seed_match(world)
+    fake_api.riot.forbidden = {withheld}
+
+    _, db_path = await crawl(seeds=[SEED])
+
+    assert query(db_path, f"SELECT skip_reason FROM matches WHERE match_id = '{withheld}'") == [
+        ("forbidden",)
+    ]
+    assert collected_ids(db_path) == collectable_ranked_ids(world) - {withheld}
+
+
+async def test_failed_match_does_not_loop_and_is_retried_on_the_next_run(
+    crawl: CrawlFn, fake_api: FakeApi, world: World
+) -> None:
+    broken = _seed_match(world)
+    fake_api.riot.broken = {broken}
+    stats, db_path = await asyncio.wait_for(crawl(seeds=[SEED]), timeout=30)
+    assert stats.failed == 1
+
+    fake_api.riot.broken = set()
+    await crawl(db_path=db_path)
+    assert broken in collected_ids(db_path)
+
+
+async def test_database_error_ends_the_run(crawl: CrawlFn, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = Store.set_player_status
+
+    def fail(self: Store, puuid: str, status: str) -> None:
+        if status in ("done", "retry"):
+            raise sqlite3.OperationalError("disk full")
+        original(self, puuid, status)
+
+    monkeypatch.setattr(Store, "set_player_status", fail)
+    with pytest.raises(sqlite3.OperationalError, match="disk full"):
+        await asyncio.wait_for(crawl(seeds=[SEED]), timeout=30)
+
+
+async def test_wider_filters_collect_matches_skipped_before(crawl: CrawlFn, world: World) -> None:
+    _, db_path = await crawl(seeds=[SEED], max_depth=0, min_duration_s=100_000)
+    assert not collected_ids(db_path)
+
+    await crawl(db_path=db_path, seeds=[SEED], max_depth=0)
+    assert collected_ids(db_path) == set(world.player("p0").match_ids) & collectable_ranked_ids(
+        world
+    )
+
+
+async def test_deeper_run_continues_from_matches_already_stored(
+    crawl: CrawlFn, world: World
+) -> None:
+    _, db_path = await crawl(seeds=[SEED], max_depth=0)
+    await crawl(db_path=db_path, seeds=[SEED])
+    assert collected_ids(db_path) == collectable_ranked_ids(world)
+
+
+async def test_crawl_leaves_the_queue_of_another_platform_alone(
+    crawl: CrawlFn, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "lol.sqlite3"
+    with Store(db_path) as store:
+        store.add_seeds(["korean-player"], "KR")
+    await crawl(db_path=db_path, seeds=[SEED], max_depth=0)
+    assert query(db_path, "SELECT status FROM players WHERE puuid = 'korean-player'") == [
+        ("pending",)
+    ]
+
+
+async def test_rebuild_restores_rows_from_raw_json(crawl: CrawlFn) -> None:
+    _, db_path = await crawl(seeds=[SEED], max_depth=0, keep_raw=True)
+    sql = "SELECT match_id, participant_id, kills, solo_tier, mastery_points FROM participants"
+    before = sorted(query(db_path, sql))
+    with Store(db_path) as store:
+        store.connection().execute("UPDATE participants SET kills = -1")
+        store.connection().execute("DELETE FROM minutes")
+        store.connection().commit()
+        rebuilt, without_raw = await rebuild(store)
+
+    assert rebuilt > 0 and without_raw == 0
+    assert sorted(query(db_path, sql)) == before
+    assert query(db_path, "SELECT COUNT(*) FROM minutes")[0][0] > 0
+
+
+async def test_raising_the_depth_limit_reaches_players_left_out_before(tmp_path: Path) -> None:
+    """The world is large enough that a crawl of depth 1 does not see all of it."""
+    big = World(seed=7, players=600, matches=200)
+    seed = big.player("p0").puuid
+    server = TestServer(FakeRiot(big, app_limit="100000:1").app())
+    await server.start_server()
+    collected = []
+    try:
+        for max_depth in (1, None):
+            config = CrawlConfig("EUW1", 1000, max_depth=max_depth, rank=False, mastery=False)
+            async with RiotClient(
+                "test-key", base_url=f"{str(server.make_url('')).rstrip('/')}/{{host}}"
+            ) as client:
+                with Store(tmp_path / "lol.sqlite3") as store:
+                    crawler = Crawler(client, store, config)
+                    if max_depth:
+                        store.add_seeds([seed], "EUW1")
+                    collected.append((await crawler.run()).collected)
+    finally:
+        await server.close()
+    assert collected[0] > 0 and collected[1] > 0
+
+
+async def test_rebuild_without_data_dragon_keeps_the_stored_names(
+    crawl: CrawlFn, fake_api: FakeApi, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, db_path = await crawl(seeds=[SEED], max_depth=0, keep_raw=True)
+    before = query(db_path, "SELECT items, keystone FROM participants")
+
+    async def offline(*args: Any) -> None:
+        return None
+
+    async with aiohttp.ClientSession() as http:
+        static = fake_api.static(http, tmp_path / "empty")
+        monkeypatch.setattr(static, "_get_json", offline)
+        with Store(db_path) as store, pytest.raises(StaticDataError):
+            await rebuild(store, static)
+
+    assert query(db_path, "SELECT items, keystone FROM participants") == before

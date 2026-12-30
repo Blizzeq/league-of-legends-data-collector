@@ -1,272 +1,149 @@
 # League of Legends Data Collector
 
-Collects League of Legends match data from the Riot Games API into a local SQLite
-database, exports it to CSV or Parquet, and builds an Excel report with champion,
-role, objective and item statistics.
+[![CI](https://github.com/Blizzeq/league-of-legends-data-collector/actions/workflows/ci.yml/badge.svg)](https://github.com/Blizzeq/league-of-legends-data-collector/actions/workflows/ci.yml)
 
-The collector crawls breadth-first: it starts from one or more players, downloads
-their recent matches, then continues with everyone they played with. The result is
-a flat table with one row per player per game and another with one row per team
-per game.
+Give it a player name and a Riot API key. It crawls match histories into SQLite, then builds
+an interactive report that answers questions such as how safe a 2,000 gold lead is at minute 15.
 
-- **Seeds:** Riot IDs (`Name#TAG`), PUUIDs, or a random sample of a ranked tier
-  (`--seed-ladder EMERALD:II`).
-- **Filters applied by the API:** queue and date range are sent to the match list
-  endpoint (one list per queue when several are selected), so games from other
-  queues are never downloaded.
-- **107 columns per player**, including laning-phase gold, CS and
-  XP differences at 10 and 15 minutes, damage and gold shares, runes, items, final
-  champion stats, a ranked snapshot and champion mastery.
-- **Rate limits read from Riot's response headers:** development, personal and
-  production keys work without configuration; `429` responses are handled.
-- **Resumable:** every match is committed on its own and a player counts as crawled
-  only once all of its queued matches are stored, so after `Ctrl+C`, an expired key
-  or a crash the next run continues where the last one stopped.
-- **Excel report:** an overview dashboard, a champion table with win-rate
-  confidence intervals, lane matchups, roles, objectives, items, an optional player
-  profile, the raw data and a glossary. Charts and tables are native Excel objects, so they
-  stay sortable and filterable.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/win-chance-dark.png">
+  <img alt="Report page with a chart of blue side's chance to win by game minute and gold lead" src="docs/images/win-chance-light.png">
+</picture>
 
-## Requirements
+*All screenshots show simulated matches from `lol-collector demo`, not real statistics.*
 
-- Python 3.11 or newer
-- A Riot API key from the [Riot Developer Portal](https://developer.riotgames.com/).
-  Development keys expire 24 hours after they are generated.
-
-## Installation
+## Try it without an API key
 
 ```bash
 git clone https://github.com/Blizzeq/league-of-legends-data-collector.git
 cd league-of-legends-data-collector
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .              # or: pip install -e ".[parquet]" for Parquet export
-cp .env.example .env          # then put your key in .env
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+
+lol-collector demo
+lol-collector report --db data/demo.sqlite3 --player "Demo Player#DEMO"
 ```
 
-The key is read from the `RIOT_API_KEY` environment variable or from a `.env` file
-in the working directory. It is never passed on the command line.
+This simulates 2,000 matches in a few seconds and writes an HTML file to `reports/`. Python
+3.11 or newer is required.
 
-## Quick start
+## Use it on real games
+
+Get a key from the [Riot Developer Portal](https://developer.riotgames.com/) and put it in
+`.env` (copy `.env.example`). Development keys expire after 24 hours.
 
 ```bash
-# Collect 500 Ranked Solo/Duo games on EUW, starting from one player
+# 500 Ranked Solo/Duo games on EUW, starting from one player
 lol-collector collect --platform EUW1 --seed "YourName#EUW" --max-matches 500
 
-# Build the Excel report, with a sheet for that player
+# The report, with a section about that player
 lol-collector report --player "YourName#EUW"
 
-# Export the tables for pandas, R, Power BI, ...
+# Tables for pandas, R or Power BI
 lol-collector export --format csv
 ```
 
-`lol-collector` is also available as `python -m lol_collector`.
+Stop the crawl whenever you like. The next `collect` without a seed continues where it
+stopped. All options are in the [command reference](docs/usage.md).
 
-## Commands
+## The report
 
-### `collect`
+**Win chance.** A logistic model fitted to every minute of every game turns the clock and
+the gold difference into a probability. Next to it are the plain counts, so you can see
+where the model and the data disagree, and a second model of the state at 15:00 that
+separates the effect of gold from turrets, dragons, Void Grubs and kills. It is scored on
+matches it has not seen.
 
-```text
-lol-collector collect -p PLATFORM [seeds] [filters] [options]
+![Calibration chart and model scores](docs/images/model.png)
+
+**Champions and matchups.** Tables sort and filter in the browser. Each win rate carries a
+95% interval, and the default order uses its lower end, so a champion with six lucky games
+does not lead the list.
+
+![Champion table with confidence intervals](docs/images/champions.png)
+
+**One player.** Form over the last ten games, champion pool compared with everyone else in
+the data, and recent games with the gold difference against the lane opponent.
+
+![Player section](docs/images/player.png)
+
+The page is a single file with no external requests. `--format xlsx` builds an Excel workbook
+with the same analyses, native charts and the raw rows.
+
+## How it works
+
+```mermaid
+flowchart LR
+    seeds[Seed players] --> queue[(Player queue)]
+    queue --> ids[Match list]
+    ids --> match[Match and timeline]
+    match --> rows[Flat rows]
+    rows --> db[(SQLite)]
+    match -- everyone in the game --> queue
+    db --> html[HTML report]
+    db --> xlsx[Excel]
+    db --> export[CSV, Parquet]
 ```
 
-| Option | Default | Description |
+- The crawl is breadth-first and its queue lives in the database. A match is written in one
+  transaction, and a player counts as done only when all of their matches are stored.
+- Rate limits come from Riot's response headers, per routing value, including the usage Riot
+  reports. Any key type works without configuration.
+- Riot answers 403 for a dead key and also for matches it withholds. The client repeats its
+  last successful request to tell them apart, so one hidden match does not end a crawl.
+- The logistic regression is about 25 lines of NumPy, tested against known coefficients.
+- The tests run against a fake Riot API on localhost and need no key or network.
+
+## The data
+
+| Table | One row per | Columns |
 |---|---|---|
-| `-p, --platform` | required | Platform to crawl: `EUW1`, `EUN1`, `NA1`, `KR`, `BR1`, ... |
-| `-s, --seed` | | Starting player as `Name#TAG` or PUUID. Repeatable. |
-| `--seed-ladder` | | Random players from a ranked tier: `CHALLENGER`, `GRANDMASTER`, `MASTER`, or `TIER[:DIVISION]` such as `DIAMOND:II`. Repeatable. |
-| `--ladder-size` | 25 | Players taken from each `--seed-ladder` tier. |
-| `-q, --queue` | `ranked-solo` | `ranked-solo`, `ranked-flex`, `draft`, `swiftplay`, `aram`, `arena`, `clash`, a numeric queue ID, or `any`. Repeatable. |
-| `--since`, `--until` | | Only games started in this UTC date range (`YYYY-MM-DD`). |
-| `-n, --max-matches` | 1000 | Stop after this many new matches. |
-| `--matches-per-player` | 20 | Match history depth requested per player (per queue when several are selected). |
-| `--max-depth` | unlimited | `0` collects only the seeds' own games. |
-| `--min-duration` | 300 | Skip games shorter than this many seconds. Remakes are always skipped. |
-| `--concurrency` | 8 | Matches processed in parallel. |
-| `--no-timeline` | | Skip timelines: one request less per match, but no laning-phase, final-stat, `dragon_soul` and team `gold_diff_at_15` columns. |
-| `--no-rank`, `--no-mastery` | | Skip ranked and mastery lookups (the most request-hungry part). |
-| `--no-static` | | Do not download Data Dragon files. Item, rune and spell names become placeholders such as `Item 3031`, and the Items sheet is left empty; champion and queue names still come from the match data. |
-| `--keep-raw` | | Also store compressed raw match and timeline JSON. |
-| `--db` | `data/lol.sqlite3` | Database file. Accepted by every command. |
+| `participants` | player and game | 113 |
+| `teams` | team and game | 34 |
+| `minutes` | game and minute | 20 |
+| `matches` | processed match, including skipped ones and why | 9 |
 
-Examples:
+The [data dictionary](docs/data-dictionary.md) describes every column. Things to know before
+drawing conclusions:
 
-```bash
-# Your own last 100 games in every queue, nobody else's
-lol-collector collect -p EUN1 -s "YourName#EUNE" -q any --max-depth 0 --matches-per-player 100
+- The sample is not random. A crawl stays close to the rank of its seeds. Seeding from
+  several tiers (`--seed-ladder EMERALD --seed-ladder GOLD`) helps.
+- Rank and mastery are read when the match is collected, not when it was played.
+- Objective and item win rates are correlations. Teams that are ahead take more of both.
+- The model's intervals treat matches as independent, although the same players appear in
+  many of them. Read them as a lower bound on the uncertainty.
+- PUUIDs are encrypted per Riot application. A key from another application needs a new
+  database.
 
-# A high-elo dataset for one month, seeded from the ladder
-lol-collector collect -p EUW1 --seed-ladder CHALLENGER --seed-ladder GRANDMASTER \
-    --since 2026-09-01 --until 2026-10-01 -n 5000
+## Riot API status
 
-# No rank or mastery lookups: about ten times fewer requests per match
-lol-collector collect -p NA1 --seed-ladder EMERALD:I --no-rank --no-mastery -n 2000
+Checked against the public documentation in December 2026:
 
-# Continue the crawl stored in the database
-lol-collector collect -p EUW1
-```
-
-Rerunning `collect` with seeds re-queues those players and fetches their newest
-games, which makes it suitable for tracking one account over time.
-
-### `report`
-
-```bash
-lol-collector report [--player "Name#TAG"] [--patch X.Y] [--queue ranked-solo] [--min-games 10] [-o report.xlsx]
-```
-
-| Sheet | Contents |
-|---|---|
-| Overview | Matches, players, average game length, blue-side win rate, games per patch, game length distribution, players by tier. |
-| Player | With `--player`: key averages, rolling win rate, champion pool against the dataset, last 20 games. |
-| Champions | Games, pick, ban and win rate with a 95% Wilson interval, KDA, CS, gold, damage, vision, gold difference at 15:00. |
-| Matchups | Champion against the enemy in the same role: games, win rate with interval, gold difference at 15:00. |
-| Roles | Averages per assigned role. |
-| Objectives | Win rate of the team that took each first objective (blood, tower, dragon, Rift Herald, Baron, inhibitor), more Void Grubs or dragons, Atakhan, a dragon soul, or a gold lead at 15:00. |
-| Items | Completed items in final inventories: games, pick rate, win rate. Needs Data Dragon item data. |
-| Data | The latest participant rows as an Excel table (`--max-data-rows`, default 20,000; `0` leaves it out). |
-| Glossary | Every column of the three tables with its type and meaning. |
-
-The report is written to `reports/lol-report-<date>.xlsx` unless `-o` is given.
-`--patch` takes the values listed by `lol-collector info`. Win rates are coloured
-on a red-grey-blue scale centred on 50%. Champions and matchups with fewer than
-`--min-games` games are left out, since a 70% win rate over five games says very
-little.
-
-Excel keeps every cell in memory while the file is written, so the Data sheet is
-capped. On a synthetic database of 10,000 matches (100,000 rows) the report took
-about 25 seconds and 1 GB of memory with the default cap, and about 90 seconds and
-2.9 GB with all rows. Use `export` for the complete data.
-
-### `export`
-
-```bash
-lol-collector export --format csv|parquet [--tables participants teams matches] [-o data/export]
-```
-
-Exports `participants` and `teams` unless `--tables` says otherwise.
-
-### `info`
-
-Prints a summary of the database: collected and skipped matches, players crawled
-and queued, date range, patches and queues.
-
-Every command also accepts `--log-level DEBUG|INFO|WARNING|ERROR` before the command
-name, and `lol-collector --version` prints the version.
-
-## Data
-
-| Table | Grain |
-|---|---|
-| `participants` | One row per player per game. |
-| `teams` | One row per team per game. |
-| `matches` | One row per processed match, including skipped ones and the reason. |
-
-[docs/data-dictionary.md](docs/data-dictionary.md) lists every column. Notes on
-interpreting the data:
-
-- **Rank and mastery are snapshots taken at collection time**, not at game time.
-  `rank_snapshot_utc` records when.
-- **Laning-phase differences** compare a player with the enemy who has the same
-  `teamPosition`. They are empty when the game ended before that minute or when
-  roles could not be paired.
-- **PUUIDs are encrypted per Riot application.** A regenerated development key
-  keeps working with the same database; a key from a different application
-  (for example a new production key) needs a new database or fresh seeds.
-- **Crawl bias:** a breadth-first crawl stays close to the seeds' rank. Seed from
-  several tiers with `--seed-ladder` for a broader sample.
-- **Missing values** are empty (NULL). Empty item slots are `0`, as in the API.
-
-## Throughput
-
-Riot enforces limits per API key and per routing value, so match data
-(`europe`, `americas`, ...) and player lookups (`euw1`, `na1`, ...) have separate
-budgets. A development key allows 20 requests per second and 100 per two minutes
-on each routing value.
-
-Each match costs one match and one timeline request on the regional routing value,
-plus up to ten rank and ten mastery lookups on the platform. Each crawled player
-costs one more regional request for the match list (one per queue).
-
-| Mode | Bottleneck | Approximate speed with a development key |
-|---|---|---|
-| Default | up to 20 platform requests per match | 2-3 matches per minute |
-| `--no-rank --no-mastery` | 2 regional requests per match plus match lists | 15-20 matches per minute |
-| `--no-rank --no-mastery --no-timeline` | 1 regional request per match plus match lists | 25-35 matches per minute |
-
-The figures are estimates from these request counts and the 50 requests per minute
-a development key allows on each routing value; match-list overhead depends on how
-many of a player's games are already stored. Ranked lookups are cached for 24 hours, so throughput improves as the
-crawl revisits players. Larger datasets call for a personal or production key,
-which the collector picks up from the response headers.
-
-## Riot API changes covered
-
-The 2025 version of this project predates several API changes. This version
-accounts for them:
-
-- Summoner names were replaced by Riot IDs. Players are identified by PUUID and
-  shown by Riot ID (`riotIdGameName#riotIdTagline`); `summonerName` is only a
-  fallback for old matches. Rank and mastery are looked up by PUUID; `summonerId`,
-  deprecated in league-v4, is not used.
-- Match-v5 data is served from four regional clusters: `americas`, `asia`,
-  `europe` and `sea`. OC1 routes to `sea`; PH2 and TH2 were merged into SG2 on
-  2025-01-08.
-- Team objectives include `horde` (Void Grubs) and `atakhan`, and teams carry
-  Feats of Warfare state.
-- The match list endpoint filters by `queue`, `startTime` and `endTime` and returns
-  at most 100 IDs per request.
-
-## Project layout
-
-```text
-src/lol_collector/
-    cli.py            command-line interface
-    client.py         async Riot API client with retries
-    ratelimit.py      limiter driven by X-App-Rate-Limit / X-Method-Rate-Limit
-    routing.py        platform and regional routing values
-    crawler.py        breadth-first crawl, filtering and enrichment
-    transform.py      match and timeline payloads -> flat rows
-    columns.py        column definitions (schema, exports, glossary)
-    storage.py        SQLite storage, crawl frontier, caches
-    static_data.py    Data Dragon names, cached per patch
-    export.py         CSV and Parquet export
-    report/           analytics and the Excel workbook
-tests/                pytest suite with a local fake Riot API
-```
+- Riot announces patches as 26.x while `gameVersion` still says 16.x. `--patch` accepts both.
+- Since patch 26.1 a bot laner's boots sit in a separate role quest slot
+  (`roleBoundItem`). They are part of the item statistics.
+- ARAM: Mayhem matches are [not available](https://github.com/RiotGames/developer-relations/issues/1204)
+  through match-v5. They are recorded as skipped with the reason `forbidden`.
+- Arena is stored by subteam with placements. Its items are left out of the win rates because
+  [Riot's policy](https://developer.riotgames.com/docs/lol) does not allow publishing them.
+- PH2 and TH2 were merged into SG2.
+- Riot has [announced](https://developer.riotgames.com/devrel-update-december-2026.html)
+  endpoint changes for development and personal keys in 2027.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
 pytest
-ruff check src tests
-black --check src tests
-mypy src
+ruff check src tests && black --check src tests && mypy src
 ```
 
-The tests run against a fake Riot API served on localhost (`tests/fakeriot.py`), so
-they need neither an API key nor network access.
-
-## Migrating from the 2025 scripts
-
-`riot_api_client.py` and `solo_duo_data_s15.py` were replaced by the
-`lol-collector` command. The Season 15 Solo/Duo script corresponds to:
-
-```bash
-lol-collector collect -p EUN1 -s "Name#TAG" -q ranked-solo --since 2025-01-09 -n 20000
-lol-collector export --format csv
-```
-
-Notable column changes: `summoner_name` is now `riot_id`; `start_utc` is
-`game_start_utc`; `duration` is `game_duration_s`; `solo_rank` and `flex_rank` are
-`solo_division` and `flex_division`; `kda_ratio` is `kda`; `damage_to_champ` is
-`damage_to_champions`; item columns hold item IDs, with names in `items`; missing
-values are empty instead of `0` or `N/A` (empty item slots stay `0`).
+Release notes are in the [changelog](CHANGELOG.md).
 
 ## Legal
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). The report embeds the Barlow typeface under the
+[SIL Open Font License](src/lol_collector/report/assets/Barlow-OFL.txt).
 
 League of Legends Data Collector isn't endorsed by Riot Games and doesn't reflect the
 views or opinions of Riot Games or anyone officially involved in producing or

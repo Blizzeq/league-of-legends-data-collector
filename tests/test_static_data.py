@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import pytest
@@ -13,6 +13,7 @@ from lol_collector.static_data import (
     FALLBACK_QUEUES,
     StaticData,
     StaticDataProvider,
+    normalize_patch,
     parse_items,
     parse_queues,
     patch_of,
@@ -104,8 +105,8 @@ async def test_incomplete_download_is_retried_after_a_while(
         provider = fake_api.static(http, tmp_path)
         real_get_json = provider._get_json
 
-        async def items_down(url: str, cache_file: Path | None) -> object:
-            return None if url.endswith("item.json") else await real_get_json(url, cache_file)
+        async def items_down(url: str, *args: Any) -> object:
+            return None if url.endswith("item.json") else await real_get_json(url, *args)
 
         monkeypatch.setattr(provider, "_get_json", items_down)
         first = await provider.for_patch("16.19")
@@ -115,3 +116,15 @@ async def test_incomplete_download_is_retried_after_a_while(
         assert (await provider.for_patch("16.19")).items == {}  # reused within the window
         now[0] += static_data.RETRY_AFTER_S + 1
         assert (await provider.for_patch("16.19")).items  # downloaded again
+
+
+@pytest.mark.parametrize(
+    ("typed", "stored"), [("16.24", "16.24"), ("26.24", "16.24"), ("25.03", "15.3"), ("9.1", "9.1")]
+)
+def test_announced_patch_numbers_map_to_the_game_version(typed: str, stored: str) -> None:
+    assert normalize_patch(typed) == stored
+
+
+def test_nonsense_patch_is_rejected() -> None:
+    with pytest.raises(ValueError, match="not a patch"):
+        normalize_patch("latest")

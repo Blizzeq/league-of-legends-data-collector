@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>League of Legends match report</title>
+<style>
+@font-face { font-family: Barlow; font-weight: 400; src: url(data:font/woff2;base64,{{barlow-400}}) format("woff2"); }
+@font-face { font-family: Barlow; font-weight: 600; src: url(data:font/woff2;base64,{{barlow-600}}) format("woff2"); }
+@font-face { font-family: "Barlow Semi Condensed"; font-weight: 600; src: url(data:font/woff2;base64,{{barlow-semicondensed-600}}) format("woff2"); }
+
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#ffffff, #131a26);
+  --band: light-dark(#eaf0f7, #1b2434);
+  --ink: light-dark(#14233a, #e8edf5);
+  --ink-2: light-dark(#52627a, #a3b1c6);
+  --rule: light-dark(#d3dce8, #2f3b50);
+  --blue: light-dark(#257de0, #338ced);
+  --red: light-dark(#d93b3e, #eb6263);
+  --mid: light-dark(#eef0f2, #343c4a);
+  --blue-tint: light-dark(#c4dcf8, #1d4675);
+  --red-tint: light-dark(#f8cdcc, #74302f);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 400 16px/1.5 Barlow, system-ui, sans-serif; }
+main, header, footer { width: min(1120px, 100% - 40px); margin-inline: auto; }
+h1, h2, h3 { font-family: "Barlow Semi Condensed", Barlow, sans-serif; font-weight: 600; line-height: 1.15; text-wrap: balance; margin: 0; }
+h1 { font-size: 44px; letter-spacing: -.01em; }
+h2 { font-size: 30px; }
+h3 { font-size: 19px; }
+p { margin: 8px 0 0; max-width: 68ch; }
+.note { color: var(--ink-2); }
+header { padding: 40px 0 28px; }
+header p { font-size: 18px; }
+.synthetic { display: inline-block; margin: 0 0 14px; padding: 4px 12px; background: #ffd84d; color: #2b2300; font-weight: 600; }
+.synthetic[hidden] { display: none; }
+nav { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: 18px; }
+a { color: var(--blue); text-underline-offset: 3px; }
+section { padding: 44px 0 12px; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 36px 48px; margin-top: 28px; }
+.trio { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 28px 40px; margin-top: 24px; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--ink-2); font: 400 13px Barlow, sans-serif; }
+svg text.strong { fill: var(--ink); font-weight: 600; }
+.grid { stroke: var(--rule); stroke-width: 1; }
+.field { position: relative; margin-top: 22px; touch-action: pan-y; }
+.field canvas { position: absolute; }
+.field svg { position: relative; }
+.contour { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+.readout { min-height: 30px; margin-top: 10px; font-size: 19px; }
+.readout b { font-weight: 600; }
+
+.scroll { overflow-x: auto; margin-top: 16px; }
+.tall { max-height: 620px; overflow-y: auto; border-bottom: 1px solid var(--rule); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 12px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--rule); }
+th:first-child, td:first-child, .text { text-align: left; }
+thead th { position: sticky; top: 0; z-index: 1; background: var(--band); font-weight: 600; border: 0; vertical-align: bottom; }
+th button { all: unset; cursor: pointer; }
+th button:focus-visible { outline: 3px solid var(--blue); }
+th[aria-sort=ascending] button::after { content: " \25B2"; font-size: 10px; }
+th[aria-sort=descending] button::after { content: " \25BC"; font-size: 10px; }
+td svg { width: 170px; height: 18px; display: inline-block; vertical-align: middle; }
+td.rate { font-weight: 600; }
+td small { color: var(--ink-2); font-size: 13px; margin-left: 6px; font-weight: 400; }
+
+.controls { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin-top: 16px; }
+input, select { font: inherit; color: var(--ink); background: var(--page); border: 1px solid var(--ink-2); border-radius: 4px; padding: 6px 10px; }
+.roles { display: flex; flex-wrap: wrap; border: 1px solid var(--ink-2); border-radius: 4px; overflow: hidden; }
+.roles button { font: inherit; border: 0; padding: 6px 12px; background: transparent; color: var(--ink); cursor: pointer; }
+.roles button[aria-pressed=true] { background: var(--ink); color: var(--page); }
+dl.facts { display: flex; flex-wrap: wrap; gap: 14px 40px; margin: 18px 0 0; }
+dl.facts dt { color: var(--ink-2); }
+dl.facts dd { margin: 0; font: 600 28px/1.1 "Barlow Semi Condensed", sans-serif; }
+.strip { display: flex; gap: 3px; margin-top: 12px; }
+.strip i { flex: 1; max-width: 34px; height: 26px; background: var(--red); clip-path: inset(50% 0 0 0); }
+.strip i.won { background: var(--blue); clip-path: inset(0 0 50% 0); }
+#tip { position: fixed; z-index: 9; pointer-events: none; background: var(--ink); color: var(--page); padding: 6px 10px; border-radius: 4px; font-size: 14px; max-width: 280px; opacity: 0; }
+footer { margin-top: 48px; padding: 24px 0 48px; border-top: 1px solid var(--rule); color: var(--ink-2); font-size: 14px; }
+footer p { max-width: 100ch; }
+@media (max-width: 640px) { h1 { font-size: 34px; } h2 { font-size: 26px; } }
+@media print { .tall { max-height: none; } .controls, nav { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div id="synthetic" class="synthetic" hidden>Synthetic demo data. These numbers do not describe the real game.</div>
+  <h1 id="title"></h1>
+  <p id="summary"></p>
+  <nav id="nav" aria-label="Sections"></nav>
+</header>
+<main id="main"></main>
+<footer id="footer"></footer>
+<div id="tip" role="status"></div>
+<script type="application/json" id="data">{{data}}</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+
+/* ---------------------------------------------------------------- helpers */
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== null && v !== undefined && v !== false) node.setAttribute(k, v === true ? "" : v);
+  }
+  node.append(...children.filter(c => c !== null && c !== undefined));
+  return node;
+}
+function svg(tag, attrs = {}, text) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+const has = v => v !== null && v !== undefined;
+const num = (v, d = 0) => has(v) ? v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–";
+const pct = (v, d = 1) => has(v) ? num(v * 100, d) + "%" : "–";
+const signed = v => has(v) ? (v > 0 ? "+" : v < 0 ? "−" : "") + num(Math.abs(v)) : "–";
+const day = v => v ? new Date(v).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "–";
+const narrow = innerWidth < 640;  // charts keep their text size on phones
+const role = r => ({ TOP: "Top", JUNGLE: "Jungle", MID: "Mid", BOT: "Bot", SUPPORT: "Support" })[r] || r || "–";
+const tint = (v, spread) => has(v)
+  ? `background: color-mix(in oklab, var(--${v >= 0 ? "blue" : "red"}-tint) ${Math.min(Math.abs(v) / spread, 1) * 100}%, transparent)` : null;
+
+const tip = $("tip");
+function hint(node, text) {
+  const show = e => {
+    tip.textContent = text;
+    tip.style.opacity = 1;
+    const box = node.getBoundingClientRect();
+    const x = e.clientX || box.left, y = e.clientY || box.bottom;
+    tip.style.left = Math.min(x + 14, innerWidth - tip.offsetWidth - 8) + "px";
+    tip.style.top = Math.min(y + 14, innerHeight - tip.offsetHeight - 8) + "px";
+  };
+  node.addEventListener("pointermove", show);
+  node.addEventListener("pointerleave", () => { tip.style.opacity = 0; });
+  return node;
+}
+function section(id, title, ...children) {
+  $("nav").append(el("a", { href: "#" + id }, title));
+  const node = el("section", { id }, el("h2", {}, title), ...children);
+  $("main").append(node);
+  return node;
+}
+
+/* Sortable table. Columns: {key, label, text, cell(row) -> node|string, style(row), hint}. */
+function table(columns, rows, { sort = null, tall = false, caption } = {}) {
+  let key = sort, down = true;
+  const body = el("tbody");
+  const heads = columns.map(c => {
+    const button = el("button", { type: "button", onclick: () => {
+      down = key === c.key ? !down : !c.text;
+      key = c.key;
+      draw();
+    } }, c.label);
+    const th = el("th", { class: c.text ? "text" : "", scope: "col" }, button);
+    return c.hint ? hint(th, c.hint) : th;
+  });
+  let current = rows;
+  function draw() {
+    heads.forEach((h, i) => key === columns[i].key
+      ? h.setAttribute("aria-sort", down ? "descending" : "ascending") : h.removeAttribute("aria-sort"));
+    const sorted = key ? [...current].sort((a, b) => {
+      const x = a[key], y = b[key];
+      if (!has(x) || !has(y)) return has(y) - has(x);
+      return (typeof x === "string" ? x.localeCompare(y) : x - y) * (down ? -1 : 1);
+    }) : current;
+    body.replaceChildren(...sorted.map(r => el("tr", {}, ...columns.map(c =>
+      el("td", { class: [c.text ? "text" : "", c.class || ""].join(" "), style: c.style ? c.style(r) : null },
+        c.cell ? c.cell(r) : has(r[c.key]) ? String(r[c.key]) : "–")))));
+  }
+  draw();
+  const node = el("div", { class: "scroll" + (tall ? " tall" : ""), tabindex: "0" },
+    el("table", { "aria-label": caption || null }, el("thead", {}, el("tr", {}, ...heads)), body));
+  node.update = next => { current = next; draw(); };
+  return node;
+}
+
+/* A win rate with its 95% interval on a fixed scale; the tick marks 50%. */
+function interval(r, from, to) {
+  const x = v => 4 + (Math.min(Math.max(v, from), to) - from) / (to - from) * 162;
+  const color = r.win_rate_low > 0.5 ? "var(--blue)" : r.win_rate_high < 0.5 ? "var(--red)" : "var(--ink-2)";
+  const node = svg("svg", { viewBox: "0 0 170 18", "aria-hidden": "true" });
+  node.append(svg("line", { x1: x(0.5), x2: x(0.5), y1: 0, y2: 18, class: "grid" }),
+    svg("line", { x1: x(r.win_rate_low), x2: x(r.win_rate_high), y1: 9, y2: 9, stroke: color, "stroke-width": 2 }),
+    svg("circle", { cx: x(r.win_rate), cy: 9, r: 4.5, fill: color }));
+  return hint(node, `${pct(r.win_rate)} over ${num(r.games)} games, 95% interval ${pct(r.win_rate_low)} to ${pct(r.win_rate_high)}`);
+}
+const rateColumns = (from, to) => [
+  { key: "win_rate", label: "Win rate", class: "rate", cell: r => pct(r.win_rate) },
+  { key: "win_rate_low", label: `95% interval (${pct(from, 0)} to ${pct(to, 0)})`, cell: r => interval(r, from, to), hint: "Sorts by the lower end of the interval, which keeps lucky small samples from the top. Blue and red mark champions whose whole interval is above or below 50%." },
+];
+
+/* Horizontal dots or bars measured from a reference value. */
+function rows(data, { label, value, low, high, ref, min, max, format, detail, log = false, height = 34 }) {
+  const W = narrow ? 350 : 520, left = narrow ? 150 : 170, right = 62, H = data.length * height + 26;
+  const f = log ? Math.log : v => v;
+  const x = v => left + (f(Math.min(Math.max(v, min), max)) - f(min)) / (f(max) - f(min)) * (W - left - right);
+  const node = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" });
+  node.append(svg("line", { x1: x(ref), x2: x(ref), y1: 0, y2: H - 22, class: "grid" }),
+    svg("text", { x: x(ref), y: H - 5, "text-anchor": "middle" }, format(ref)));
+  data.forEach((r, i) => {
+    const y = i * height + height / 2, v = r[value];
+    if (!has(v)) return;
+    const unclear = low && r[low] < ref && r[high] > ref;
+    const color = unclear ? "var(--ink-2)" : v >= ref ? "var(--blue)" : "var(--red)";
+    const g = svg("g");
+    g.append(svg("rect", { x: 0, y: y - height / 2, width: W, height, fill: "transparent" }),
+      svg("text", { x: left - 14, y: y + 4, "text-anchor": "end", class: "strong" }, r[label]));
+    if (low) g.append(svg("line", { x1: x(r[low]), x2: x(r[high]), y1: y, y2: y, stroke: color, "stroke-width": 2 }),
+      svg("circle", { cx: x(v), cy: y, r: 5, fill: color }));
+    else g.append(svg("rect", { x: Math.min(x(ref), x(v)), y: y - 8, width: Math.max(Math.abs(x(v) - x(ref)), 1), height: 16, rx: 3, fill: color }));
+    g.append(svg("text", { x: W, y: y + 4, "text-anchor": "end", class: "strong" }, format(v)));
+    node.append(hint(g, detail(r)));
+  });
+  return node;
+}
+
+function columns(data, label, value, unit) {
+  const W = 340, H = 170, base = H - 24, top = 18;
+  const max = Math.max(...data.map(r => r[value]), 1), step = W / data.length;
+  const node = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" });
+  const peak = data.findIndex(r => r[value] === max);
+  data.forEach((r, i) => {
+    const h = r[value] / max * (base - top), w = Math.min(step - 3, 46), x = i * step + (step - w) / 2;
+    const g = svg("g");
+    g.append(svg("rect", { x: i * step, y: 0, width: step, height: base, fill: "transparent" }),
+      svg("path", { d: `M${x},${base}v${-Math.max(h - 3, 0)}q0,-3 3,-3h${w - 6}q3,0 3,3v${Math.max(h - 3, 0)}z`, fill: "var(--blue)", visibility: h ? "visible" : "hidden" }));
+    if (i === peak) g.append(svg("text", { x: x + w / 2, y: base - h - 5, "text-anchor": "middle", class: "strong" }, num(r[value])));
+    if (step > 30 || i % 2 === 0) g.append(svg("text", { x: i * step + step / 2, y: H - 6, "text-anchor": "middle" }, r[label]));
+    node.append(hint(g, `${r.name || r[label]}: ${num(r[value])} ${unit}`));
+  });
+  node.append(svg("line", { x1: 0, x2: W, y1: base, y2: base, class: "grid" }));
+  return node;
+}
+
+/* ----------------------------------------------------------------- header */
+const F = D.facts;
+$("synthetic").hidden = !D.meta.synthetic;
+$("title").textContent = D.meta.synthetic ? "Match report on simulated games" : `${F.Queues || "Matches"} on ${F.Platforms}`;
+const patchText = D.patches.length > 1 ? `patches ${D.patches[0].patch} to ${D.patches.at(-1).patch}` : D.patches.length ? `patch ${D.patches[0].patch}` : "unknown patch";
+$("summary").textContent = `${num(F.Matches)} matches with ${num(F["Unique players"])} players, ${patchText}, played from ${day(F["First game"])} to ${day(F["Last game"])}. ` +
+  `The average game took ${num(F["Average game length (min)"], 1)} minutes${has(F["Blue side win rate"]) ? ` and blue side won ${pct(F["Blue side win rate"])}` : ""}.`;
+
+/* ------------------------------------------------------- the win field */
+const logistic = z => 1 / (1 + Math.exp(-z));
+function winChance(minute, gold) {
+  const [a0, a1, b0, b1, b2] = D.surface.coefficients, t = (minute - 20) / 10;
+  return logistic(a0 + a1 * t + (b0 + b1 * t + b2 * t * t) * gold / 1000);
+}
+function goldFor(minute, p) {
+  const [a0, a1, b0, b1, b2] = D.surface.coefficients, t = (minute - 20) / 10;
+  return (Math.log(p / (1 - p)) - a0 - a1 * t) / (b0 + b1 * t + b2 * t * t) * 1000;
+}
+function limitAt(minute) {
+  const { minutes, limits } = D.surface;
+  const i = Math.max(1, minutes.findIndex(m => m >= minute));
+  const f = Math.min(Math.max((minute - minutes[i - 1]) / (minutes[i] - minutes[i - 1]), 0), 1);
+  return limits[i - 1] + (limits[i] - limits[i - 1]) * f;
+}
+function winField() {
+  const W = narrow ? 350 : 1120, H = narrow ? 330 : 470, L = narrow ? 46 : 74, R = narrow ? 38 : 84, T = 14, B = 44;
+  const m0 = D.surface.minutes[0], m1 = D.surface.minutes.at(-1);
+  const top = Math.ceil(Math.max(...D.surface.limits) / 1000) * 1000;
+  const x = m => L + (m - m0) / (m1 - m0) * (W - L - R), y = g => T + (top - g) / (2 * top) * (H - T - B);
+  const canvas = el("canvas", { "aria-hidden": "true" });
+  const plot = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
+    "aria-label": "Blue side's chance to win by game minute and gold lead. The table below holds the counted win rates." });
+  const box = el("div", { class: "field" }, canvas, plot);
+  const readout = el("div", { class: "readout", "aria-live": "polite" });
+
+  function paint() {
+    const scale = plot.clientWidth / W || 1, dpr = devicePixelRatio || 1;
+    const w = (W - L - R) * scale, h = (H - T - B) * scale;
+    Object.assign(canvas.style, { left: L * scale + "px", top: T * scale + "px", width: w + "px", height: h + "px" });
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext("2d");
+    const probe = name => { box.style.color = `var(--${name})`; const c = getComputedStyle(box).color.match(/[\d.]+/g).map(Number); box.style.color = ""; return c; };
+    const red = probe("red"), mid = probe("mid"), blue = probe("blue");
+    const mix = p => {
+      const s = Math.pow(Math.abs(p - 0.5) * 2, 0.9), pole = p > 0.5 ? blue : red;
+      return `rgb(${mid.slice(0, 3).map((c, i) => Math.round(c + (pole[i] - c) * s)).join()})`;
+    };
+    for (let i = 0; i < canvas.width; i++) {
+      const minute = m0 + (i + 0.5) / canvas.width * (m1 - m0), limit = limitAt(minute);
+      const y0 = (top - limit) / (2 * top) * canvas.height, y1 = (top + limit) / (2 * top) * canvas.height;
+      const gradient = ctx.createLinearGradient(0, y0, 0, y1);
+      for (let k = 0; k <= 16; k++) gradient.addColorStop(k / 16, mix(winChance(minute, limit * (1 - k / 8))));
+      ctx.fillStyle = gradient;
+      ctx.fillRect(i, y0, 1, y1 - y0);
+    }
+  }
+
+  const stepG = top > 12000 ? 5000 : top > 6000 ? 2500 : 1000;
+  for (let g = -Math.floor(top / stepG) * stepG; g <= top; g += stepG) {
+    plot.append(svg("text", { x: L - 10, y: y(g) + 4, "text-anchor": "end" }, g ? `${g > 0 ? "+" : "−"}${Math.abs(g / 1000)}k` : "even"));
+  }
+  for (let m = Math.ceil(m0 / 5) * 5; m <= m1; m += narrow ? 10 : 5) plot.append(svg("text", { x: x(m), y: H - B + 22, "text-anchor": "middle" }, `${m}:00`));
+  plot.append(svg("text", { x: L + 12, y: T + 16, class: "strong" }, "Blue ahead in gold"),
+    svg("text", { x: L + 12, y: H - B - 10, class: "strong" }, "Red ahead in gold"));
+  for (const p of [0.1, 0.25, 0.5, 0.75, 0.9]) {
+    let d = "", last = null;
+    for (let m = m0; m <= m1 + 1e-9; m += 0.25) {
+      const g = goldFor(m, p);
+      if (Math.abs(g) > limitAt(m)) continue;
+      d += (d ? "L" : "M") + x(m).toFixed(1) + "," + y(g).toFixed(1);
+      last = [m, g];
+    }
+    if (!last) continue;
+    plot.append(svg("path", { d, class: "contour", "stroke-dasharray": p === 0.5 ? "none" : "2 4" }),
+      svg("text", { x: x(last[0]) + 8, y: y(last[1]) + 4, class: "strong" }, p === 0.5 ? "50%" : pct(p, 0)));
+  }
+  const cursor = svg("circle", { r: 7, fill: "none", stroke: "var(--ink)", "stroke-width": 2.5 });
+  plot.append(cursor);
+
+  let at = [Math.min(15, m1), 2000];
+  function say() {
+    const [m, g] = at, p = winChance(m, g), side = g >= 0 ? "Blue" : "Red", chance = g >= 0 ? p : 1 - p;
+    cursor.setAttribute("cx", x(m)); cursor.setAttribute("cy", y(g));
+    readout.replaceChildren(`${side} is ${num(Math.abs(g))} gold ahead at ${m}:00 and wins `, el("b", {}, pct(chance, 0)), " of such games.");
+  }
+  plot.addEventListener("pointermove", e => {
+    const b = plot.getBoundingClientRect(), k = W / b.width;
+    const m = Math.round(m0 + ((e.clientX - b.left) * k - L) / (W - L - R) * (m1 - m0));
+    if (m < m0 || m > m1) return;
+    const g = Math.round((top - ((e.clientY - b.top) * k - T) / (H - T - B) * 2 * top) / 100) * 100;
+    at = [m, Math.min(Math.max(g, -limitAt(m)), limitAt(m))];
+    at[1] = Math.round(at[1] / 100) * 100;
+    say();
+  });
+  say();
+  new ResizeObserver(paint).observe(plot);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
+  return [box, readout];
+}
+
+/* ----------------------------------------------------------------- leads */
+function leadTable() {
+  const minutes = [...new Set(D.leads.map(r => r.minute))], buckets = [...new Set(D.leads.map(r => r.lead))];
+  const cell = r => {
+    const node = el("td", { style: r.games ? tint(r.win_rate - 0.5, 0.45) : null }, r.games ? pct(r.win_rate, 0) : "–", el("small", {}, num(r.games)));
+    return r.games ? hint(node, `${num(r.wins)} of ${num(r.games)} games won, 95% interval ${pct(r.win_rate_low)} to ${pct(r.win_rate_high)}`) : node;
+  };
+  return el("div", { class: "scroll", tabindex: "0" }, el("table", {},
+    el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Lead"), ...minutes.map(m => el("th", { scope: "col" }, `at ${m}:00`)))),
+    el("tbody", {}, ...buckets.map(b => el("tr", {}, el("td", {}, b), ...minutes.map(m => cell(D.leads.find(r => r.minute === m && r.lead === b))))))));
+}
+function calibration() {
+  const W = 420, H = 320, L = 44, B = 40, data = D.model.calibration;
+  const x = v => L + v * (W - L - 12), y = v => 10 + (1 - v) * (H - B - 10);
+  const node = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", style: "max-width:460px" });
+  for (const v of [0, 0.25, 0.5, 0.75, 1]) node.append(
+    svg("line", { x1: x(0), x2: x(1), y1: y(v), y2: y(v), class: "grid" }),
+    svg("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, pct(v, 0)),
+    svg("text", { x: x(v), y: H - B + 18, "text-anchor": "middle" }, pct(v, 0)));
+  node.append(svg("line", { x1: x(0), y1: y(0), x2: x(1), y2: y(1), stroke: "var(--ink-2)", "stroke-dasharray": "2 4" }),
+    svg("text", { x: x(1), y: H - 4, "text-anchor": "end" }, "Predicted chance, blue side"));
+  const most = Math.max(...data.map(r => r.games));
+  for (const r of data) node.append(hint(svg("circle", { cx: x(r.predicted), cy: y(r.observed), r: 4 + 6 * Math.sqrt(r.games / most), fill: "var(--blue)", stroke: "var(--page)", "stroke-width": 2 }),
+    `Predicted ${pct(r.predicted)}, blue won ${pct(r.observed)} of ${num(r.games)} games`));
+  return node;
+}
+if (D.leads.length) {
+  const parts = [el("p", {}, "Blue side's chance to win, given the minute and the gold difference between the teams. Move over the field to read a value.")];
+  if (D.surface) parts.push(...winField(), el("p", { class: "note" }, `Logistic model over every minute of ${num(D.surface.matches)} matches. The colour stops at the 98th percentile of leads seen at that minute.`));
+  else parts[0] = el("p", { class: "note" }, `The win chance model needs at least ${D.meta.min_matches} matches with timelines.`);
+  const pair = el("div", { class: "pair" }, el("div", {}, el("h3", {}, "Counted, not modelled"),
+    el("p", { class: "note" }, "Win rate of the side that is ahead. The small number is the count of games."), leadTable()));
+  section("lead", "What a gold lead is worth", ...parts, pair);
+  if (D.model) {
+    const M = D.model, best = M.scores[0], gold = M.scores[1];
+    const lo = Math.min(0.7, ...M.effects.map(r => r.low)), hi = Math.max(1.5, ...M.effects.map(r => r.high));
+    pair.append(el("div", {}, el("h3", {}, `Which advantages matter at ${M.minute}:00`),
+      el("p", { class: "note" }, "Change in the odds of winning per unit, with the other advantages held equal. 95% intervals."),
+      el("div", { style: "margin-top:18px" }, rows(M.effects, { label: "feature", value: "odds_ratio", low: "low", high: "high", ref: 1, min: lo, max: hi, log: true, format: v => "×" + num(v, 2),
+        detail: r => `${r.feature}: odds ×${num(r.odds_ratio, 2)}, 95% interval ×${num(r.low, 2)} to ×${num(r.high, 2)}` }))));
+    section("model", "Can the model be trusted?",
+      el("p", {}, `Every match was scored by a model fitted without it. At ${M.minute}:00 the model ranks a won game above a lost one ${pct(best.auc)} of the time, and gold alone reaches ${pct(gold.auc)}.`),
+      el("div", { class: "pair" },
+        el("div", {}, el("h3", {}, "Predicted against observed"), el("p", { class: "note" }, "On the diagonal, a predicted 70% wins 70% of the time. Larger dots hold more games."), el("div", { style: "margin-top:14px" }, calibration())),
+        el("div", {}, el("h3", {}, "Scores on unseen matches"), el("p", { class: "note" }, "Lower log loss and Brier score are better. The base rate ignores the state of the game."),
+          table([{ key: "model", label: "Model", text: true }, { key: "log_loss", label: "Log loss", cell: r => num(r.log_loss, 3) }, { key: "brier", label: "Brier", cell: r => num(r.brier, 3) }, { key: "auc", label: "AUC", cell: r => num(r.auc, 3) }], M.scores))));
+  }
+}
+
+/* ---------------------------------------------------------------- player */
+if (D.player) {
+  const P = D.player, S = P.summary, W = narrow ? 350 : 1120, H = narrow ? 180 : 230, L = 50;
+  // The first nine windows are shorter than ten games and jump around.
+  if (P.form.length > 20) P.form.splice(0, 9);
+  const n = P.form.length, x = i => L + (n > 1 ? i / (n - 1) : 0.5) * (W - L - 12), y = v => 12 + (1 - v) * (H - 44);
+  const line = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" });
+  for (const v of [0, 0.5, 1]) line.append(svg("line", { x1: L, x2: W - 12, y1: y(v), y2: y(v), class: "grid" }), svg("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, pct(v, 0)));
+  line.append(svg("path", { d: P.form.map((r, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(r.rolling_win_rate).toFixed(1)).join(""), fill: "none", stroke: "var(--blue)", "stroke-width": 2 }));
+  P.form.forEach((r, i) => line.append(hint(svg("circle", { cx: x(i), cy: y(r.rolling_win_rate), r: n > 60 ? 7 : 9, fill: "transparent" }), `Game ${r.game}, ${day(r.date)}: ${pct(r.rolling_win_rate, 0)} over the last ten`)));
+  if (n) line.append(svg("text", { x: L, y: H - 8 }, day(P.form[0].date)), svg("text", { x: W - 12, y: H - 8, "text-anchor": "end" }, day(P.form.at(-1).date)));
+  const fact = (k, v) => el("div", {}, el("dt", {}, k), el("dd", {}, v));
+  section("player", P.riot_id,
+    el("dl", { class: "facts" }, fact("Games", num(S.Games)), fact("Win rate", pct(S["Win rate"])), fact("KDA", num(S.KDA, 2)), fact("CS per minute", num(S["CS per minute"], 1)),
+      fact("Damage share", pct(S["Damage share"])), fact("Gold against lane at 15:00", signed(S["Gold diff at 15:00"])), fact("Main role", role(S["Main position"]))),
+    el("div", { style: "margin-top:28px" }, el("h3", {}, "Win rate over the last ten games"), line),
+    el("div", { class: "pair" },
+      el("div", {}, el("h3", {}, "Champion pool"), table([
+        { key: "champion", label: "Champion", text: true }, { key: "games", label: "Games" }, { key: "win_rate", label: "Win rate", class: "rate", cell: r => pct(r.win_rate, 0) },
+        { key: "dataset_win_rate", label: "Everyone", cell: r => pct(r.dataset_win_rate, 0), hint: "Win rate of this champion across the whole dataset" },
+        { key: "kda", label: "KDA", cell: r => num(r.kda, 2) }, { key: "gold_diff_at_15", label: "Gold at 15", cell: r => signed(r.gold_diff_at_15), style: r => tint(r.gold_diff_at_15, 1500) }], P.champions, { sort: "games", tall: P.champions.length > 12 })),
+      el("div", {}, el("h3", {}, `Last ${P.recent.length} games`), el("div", { class: "strip", role: "img", "aria-label": "Results, newest first" }, ...P.recent.map(r => hint(el("i", { class: r.result === "Win" ? "won" : "" }), `${r.result} on ${r.champion}, ${day(r.date)}`))),
+        table([{ key: "date", label: "Date", text: true, cell: r => day(r.date) }, { key: "champion", label: "Champion", text: true }, { key: "result", label: "Result", text: true },
+          { key: "kills", label: "K / D / A", cell: r => `${r.kills} / ${r.deaths} / ${r.assists}` }, { key: "gold_diff_at_15", label: "Gold at 15", cell: r => signed(r.gold_diff_at_15), style: r => tint(r.gold_diff_at_15, 1500) }], P.recent))));
+}
+
+/* ------------------------------------------------------------- champions */
+if (D.champions.length) {
+  let chosen = "All", words = "";
+  const search = el("input", { type: "search", placeholder: "Find a champion", "aria-label": "Find a champion", oninput: e => { words = e.target.value.toLowerCase(); apply(); } });
+  const buttons = ["All", "TOP", "JUNGLE", "MID", "BOT", "SUPPORT"].map(r => el("button", { type: "button", "aria-pressed": String(r === "All"), onclick: e => {
+    chosen = r; buttons.forEach(b => b.setAttribute("aria-pressed", String(b === e.target))); apply(); } }, r === "All" ? r : role(r)));
+  const champs = table([
+    { key: "champion", label: "Champion", text: true }, { key: "main_position", label: "Main role", text: true, cell: r => role(r.main_position) }, { key: "games", label: "Games", cell: r => num(r.games) }, ...rateColumns(0.3, 0.7),
+    { key: "pick_rate", label: "Picked", cell: r => pct(r.pick_rate) }, { key: "ban_rate", label: "Banned", cell: r => pct(r.ban_rate) }, { key: "kda", label: "KDA", cell: r => num(r.kda, 2) },
+    { key: "cs_per_min", label: "CS/min", cell: r => num(r.cs_per_min, 1) }, { key: "damage_per_min", label: "Damage/min", cell: r => num(r.damage_per_min) },
+    { key: "gold_diff_at_15", label: "Gold at 15", cell: r => signed(r.gold_diff_at_15), style: r => tint(r.gold_diff_at_15, 600), hint: "Average gold difference to the lane opponent at 15:00" }], D.champions, { sort: "win_rate_low", tall: true, caption: "Champions" });
+  const apply = () => champs.update(D.champions.filter(r => (chosen === "All" || r.main_position === chosen) && r.champion.toLowerCase().includes(words)));
+  section("champions", "Champions", el("p", {}, `Champions with at least ${D.meta.min_games} games. Sorted by the lower end of the win rate interval, so small samples have to earn their place.`),
+    el("div", { class: "controls" }, el("div", { class: "roles", role: "group", "aria-label": "Role" }, ...buttons), search), champs);
+}
+if (D.matchups.length) {
+  const names = [...new Set(D.matchups.map(r => r.champion))].sort();
+  const first = [...D.matchups].sort((a, b) => b.games - a.games)[0].champion;
+  const of = name => D.matchups.filter(r => r.champion === name);
+  const versus = table([{ key: "opponent", label: "Against", text: true }, { key: "position", label: "Role", text: true, cell: r => role(r.position) }, { key: "games", label: "Games", cell: r => num(r.games) }, ...rateColumns(0.1, 0.9),
+    { key: "gold_diff_at_15", label: "Gold at 15", cell: r => signed(r.gold_diff_at_15), style: r => tint(r.gold_diff_at_15, 1000) }], of(first), { sort: "win_rate_low", tall: true, caption: "Matchups" });
+  const select = el("select", { id: "pick", onchange: e => versus.update(of(e.target.value)) }, ...names.map(n => el("option", { value: n, selected: n === first }, n)));
+  section("matchups", "Matchups", el("p", {}, `Results against the enemy in the same role, for pairs that met at least ${D.meta.min_games} times.`), el("div", { class: "controls" }, el("label", { for: "pick" }, "Champion"), select), versus);
+}
+
+/* ---------------------------------------------------- objectives, items */
+if (D.objectives.length) section("objectives", "Objectives and roles", el("div", { class: "pair" },
+  el("div", {}, el("h3", {}, "Win rate of the team that took it"), el("p", { class: "note" }, "This is a correlation. Teams that are winning anyway take more objectives."),
+    el("div", { style: "margin-top:14px" }, rows(D.objectives, { label: "objective", value: "win_rate", ref: 0.5, min: 0.3, max: 1, format: v => pct(v, 0), detail: r => `${r.objective}: ${pct(r.win_rate)} won over ${num(r.games)} teams, seen in ${pct(r.occurs_in, 0)} of games` }))),
+  el("div", {}, el("h3", {}, "Averages by role"), table([{ key: "position", label: "Role", text: true, cell: r => role(r.position) }, { key: "kda", label: "KDA", cell: r => num(r.kda, 2) }, { key: "cs_per_min", label: "CS/min", cell: r => num(r.cs_per_min, 1) },
+    { key: "gold_per_min", label: "Gold/min", cell: r => num(r.gold_per_min) }, { key: "damage_share", label: "Damage share", cell: r => pct(r.damage_share, 0) }, { key: "vision_score_per_min", label: "Vision/min", cell: r => num(r.vision_score_per_min, 2) }], D.roles))));
+if (D.items.length) section("items", "Items", el("p", {}, "Completed items in final inventories. Items finished late in a won game look stronger than they are."), table([
+  { key: "item", label: "Item", text: true }, { key: "gold", label: "Cost", cell: r => num(r.gold) }, { key: "games", label: "Games", cell: r => num(r.games) }, { key: "pick_rate", label: "Built by", cell: r => pct(r.pick_rate) },
+  { key: "win_rate", label: "Win rate", class: "rate", cell: r => pct(r.win_rate), style: r => tint(r.win_rate - 0.5, 0.15) }], D.items, { sort: "games", tall: D.items.length > 15 }));
+
+section("sample", "What is in the data", el("div", { class: "trio" },
+  D.lengths.length ? el("div", {}, el("h3", {}, "Game length in minutes"), columns(D.lengths, "length", "games", "games")) : null,
+  D.patches.length ? el("div", {}, el("h3", {}, "Games per patch"), columns(D.patches, "patch", "games", "games")) : null,
+  D.tiers.length ? el("div", {}, el("h3", {}, "Players by Solo/Duo tier"), columns(D.tiers.map(r => ({ ...r, name: r.tier[0] + r.tier.slice(1).toLowerCase(), short: r.tier === "GRANDMASTER" ? "GM" : r.tier === "UNRANKED" ? "–" : r.tier[0] })), "short", "players", "players")) : null));
+
+$("footer").append(el("p", {}, `Built by lol-data-collector ${D.meta.version} on ${D.meta.generated}. Win rate intervals are 95% Wilson intervals. Ranks were read when the data was collected, not at game time. Patch 16.x in the data is what Riot announces as 26.x.`), el("p", {}, D.meta.disclaimer));
+</script>
+</body>
+</html>

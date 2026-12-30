@@ -90,3 +90,22 @@ async def test_parquet_export_round_trips_row_counts(collected_db: Path, tmp_pat
     assert collected > 0
     assert len(pd.read_parquet(participants_path)) == 10 * collected
     assert len(pd.read_parquet(teams_path)) == 2 * collected
+
+
+async def test_failed_export_keeps_the_previous_file(
+    collected_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with Store(collected_db) as store:
+        (path,) = export_tables(store, tmp_path, "csv", ["teams"])
+        before = path.read_bytes()
+
+        def broken(self: Store, table: str) -> object:
+            yield next(iter(original(self, table)))
+            raise OSError("disk full")
+
+        original = Store.iter_rows
+        monkeypatch.setattr(Store, "iter_rows", broken)
+        with pytest.raises(OSError, match="disk full"):
+            export_tables(store, tmp_path, "csv", ["teams"])
+
+    assert path.read_bytes() == before
