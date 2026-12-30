@@ -79,7 +79,13 @@ class Report:
 
     def __init__(self, path: str) -> None:
         self.book = xlsxwriter.Workbook(
-            path, {"default_date_format": "yyyy-mm-dd hh:mm", "remove_timezone": True}
+            path,
+            {
+                "default_date_format": "yyyy-mm-dd hh:mm",
+                "remove_timezone": True,
+                "strings_to_formulas": False,
+                "strings_to_urls": False,
+            },
         )
         self.book.set_size(1600, 1000)
         base = {"font_name": FONT, "font_size": 10, "font_color": INK}
@@ -210,7 +216,7 @@ class Report:
         last_row = row + len(frame)
         last_col = col + len(frame.columns) - 1
         self._table_count += 1
-        ws.add_table(
+        failed = ws.add_table(
             row, col, last_row, last_col,
             {
                 "name": f"T{self._table_count}_{ws.name.replace(' ', '')}",
@@ -219,6 +225,8 @@ class Report:
                 "data": data,
             },
         )  # fmt: skip
+        if failed:
+            raise ValueError(f"Table with {len(frame):,} rows does not fit on sheet {ws.name}")
         ws.set_row(row, 30)
         for i, name in enumerate(frame.columns):
             width = (

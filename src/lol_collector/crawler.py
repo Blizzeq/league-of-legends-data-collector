@@ -5,20 +5,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from .client import AuthenticationError, RiotApiError, RiotClient
+from .client import AuthenticationError, ForbiddenError, RiotApiError, RiotClient
 from .routing import account_region, match_region, platform_from_match_id, platform_host
-from .static_data import StaticData, StaticDataProvider, patch_of
-from .storage import Store, utc_now
+from .static_data import StaticData, StaticDataError, StaticDataProvider, patch_of
+from .storage import ProcessedMatch, Store, utc_now
 from .transform import (
     MatchFilter,
     Row,
     mastery_columns,
     match_row,
+    minute_rows,
     participant_rows,
     rank_columns,
     skip_reason,
@@ -32,6 +34,9 @@ APEX_TIERS = ("CHALLENGER", "GRANDMASTER", "MASTER")
 TIERS = ("DIAMOND", "EMERALD", "PLATINUM", "GOLD", "SILVER", "BRONZE", "IRON")
 DIVISIONS = ("I", "II", "III", "IV")
 RANKED_QUEUE_TYPES = {420: "RANKED_SOLO_5x5", 440: "RANKED_FLEX_SR"}
+
+PERMANENT_SKIPS = frozenset({"remake", "aborted", "no participants", "forbidden"})
+NOT_FOUND_RETRY = timedelta(hours=24)  # a 404 can be a match that was not published yet
 
 QueueItem = tuple[str, int, str]  # match ID, crawl depth, PUUID whose history listed it
 
@@ -113,13 +118,15 @@ class Crawler:
         self._filter = config.match_filter
         self._in_flight: set[str] = set()
         self._processed: set[str] = set()  # stored during this run
+        self._failed: set[str] = set()  # not tried again until the next run
         self._players: dict[str, _PlayerProgress] = {}
         self._busy = 0
         self._stop = asyncio.Event()
         self._fatal: BaseException | None = None
-        self._rank_tasks: dict[str, asyncio.Task[Row]] = {}
-        self._mastery_tasks: dict[tuple[str, int], asyncio.Task[Row]] = {}
+        self._rank_tasks: dict[tuple[str, str], asyncio.Task[Row]] = {}
+        self._mastery_tasks: dict[tuple[str, int, str], asyncio.Task[Row]] = {}
         self._progress_interval_s = progress_interval_s
+        store.queue_unexpanded(config.platform, config.max_depth)
 
     # ---------------------------------------------------------------- seeds
 
@@ -168,6 +175,23 @@ class Crawler:
             log.info("Stopping after the matches in progress (Ctrl+C again to quit now)...")
         self._stop.set()
 
+    def pending_players(self) -> int:
+        """Queued players this run may crawl."""
+        return self.store.pending_players(self.config.platform, self.config.max_depth)
+
+    def _settled(self, seen: ProcessedMatch) -> bool:
+        """Whether an earlier decision about a match still holds with this run's filters."""
+        if seen.collected or seen.reason in PERMANENT_SKIPS:
+            return True
+        if seen.reason == "too short":
+            return (seen.duration_s or 0) < self.config.min_duration_s
+        # Queue and date filters are applied by the match list endpoint, so a match
+        # skipped for those reasons and listed now passes the current ones.
+        return seen.reason == "not found" and seen.age < NOT_FOUND_RETRY
+
+    def _may_expand(self, depth: int) -> bool:
+        return self.config.max_depth is None or depth < self.config.max_depth
+
     def _scheduling_done(self) -> bool:
         return self.stats.collected + len(self._in_flight) >= self.config.max_matches
 
@@ -194,7 +218,7 @@ class Crawler:
                 # Enough matches are in flight; some may still be skipped and free a slot.
                 await asyncio.sleep(0.1)
                 continue
-            nxt = self.store.next_player()
+            nxt = self.store.next_player(self.config.platform, self.config.max_depth)
             if nxt is None:
                 if queue.empty() and self._busy == 0:
                     log.info("No more players to crawl.")
@@ -213,8 +237,18 @@ class Crawler:
                 continue
             self.store.set_player_status(puuid, "scheduled")
             progress = self._players.setdefault(puuid, _PlayerProgress())
-            known = self.store.known_match_ids(match_ids)
+            seen = self.store.processed(match_ids)
+            known = {m for m, outcome in seen.items() if self._settled(outcome)}
+            if self._may_expand(depth):
+                # An earlier run with a depth limit stored these without queueing the players.
+                stored = [m for m, outcome in seen.items() if outcome.collected]
+                self.store.add_players(
+                    self.store.players_in(stored), depth + 1, self.config.platform
+                )
             for match_id in match_ids:
+                if match_id in self._failed:
+                    progress.failed = True
+                    continue
                 if self._stop.is_set() or self._scheduling_done():
                     # Picked up again once a slot frees up, or on the next run.
                     self.store.set_player_status(puuid, "pending")
@@ -288,22 +322,38 @@ class Crawler:
                 log.exception("Unexpected error while processing %s", match_id)
             finally:
                 self._in_flight.discard(match_id)
-                progress = self._players.get(puuid)
-                if processed and progress is not None:
-                    progress.outstanding -= 1
-                    progress.failed |= failed
-                    self._settle(puuid)
-                elif not processed:
-                    # Dropped while stopping: crawl this player again on the next run.
-                    self.store.set_player_status(puuid, "pending")
-                self._busy -= 1
-                queue.task_done()
+                if failed:
+                    self._failed.add(match_id)
+                try:
+                    self._update_player(puuid, processed, failed)
+                except sqlite3.Error as exc:
+                    # Without this the worker would die here and the run would never end.
+                    self._fatal = self._fatal or exc
+                    self._stop.set()
+                finally:
+                    self._busy -= 1
+                    queue.task_done()
+
+    def _update_player(self, puuid: str, processed: bool, failed: bool) -> None:
+        progress = self._players.get(puuid)
+        if processed and progress is not None:
+            progress.outstanding -= 1
+            progress.failed |= failed
+            self._settle(puuid)
+        elif not processed:
+            # Dropped while stopping: crawl this player again on the next run.
+            self.store.set_player_status(puuid, "pending")
 
     # --------------------------------------------------------------- match
 
     async def _process(self, match_id: str, depth: int) -> None:
         region = match_region(platform_from_match_id(match_id))
-        match = await self.client.match(region, match_id)
+        try:
+            match = await self.client.match(region, match_id)
+        except ForbiddenError:
+            # Riot withholds some modes from match-v5, e.g. ARAM: Mayhem.
+            self._save_skipped({"metadata": {"matchId": match_id}}, "forbidden")
+            return
         if match is None:
             self._save_skipped({"metadata": {"matchId": match_id}}, "not found")
             return
@@ -317,7 +367,7 @@ class Crawler:
         participants = participant_rows(match, timeline, static)
         teams = team_rows(match, timeline, static)
 
-        host = str(match["info"].get("platformId") or self.config.platform).lower()
+        host = platform_host(match["info"].get("platformId") or self.config.platform)
         if self.config.rank or self.config.mastery:
             await asyncio.gather(*(self._enrich(row, host) for row in participants))
 
@@ -325,14 +375,15 @@ class Crawler:
             match_row(match, "collected", None, utc_now()),
             participants,
             teams,
+            minute_rows(match, timeline),
             raw=(match, timeline) if self.config.keep_raw else None,
         )
         self._processed.add(match_id)
         self.stats.collected += 1
 
-        if self.config.max_depth is None or depth < self.config.max_depth:
+        if self._may_expand(depth):
             puuids = [r["puuid"] for r in participants if r["puuid"] and r["puuid"] != "BOT"]
-            self.store.add_players(puuids, depth + 1)
+            self.store.add_players(puuids, depth + 1, self.config.platform)
 
     def _save_skipped(self, match: dict[str, Any], reason: str) -> None:
         self.store.save_match(match_row(match, "skipped", reason, utc_now()))
@@ -347,7 +398,8 @@ class Crawler:
         if data.version and data.version not in self._static_versions_saved:
             self.store.save_items(data.items.values())
             self.store.save_champions(data.champions)
-            self._static_versions_saved.add(data.version)
+            if data.complete:  # else the download is retried later
+                self._static_versions_saved.add(data.version)
         return data
 
     # ---------------------------------------------------------- enrichment
@@ -369,11 +421,12 @@ class Crawler:
     async def _rank(self, puuid: str, host: str) -> Row:
         # Share one lookup between matches processed concurrently for the same player;
         # later lookups are answered by the SQLite cache.
-        task = self._rank_tasks.get(puuid)
+        key = (puuid, host)
+        task = self._rank_tasks.get(key)
         if task is None:
             task = asyncio.ensure_future(self._fetch_rank(puuid, host))
-            self._rank_tasks[puuid] = task
-            task.add_done_callback(lambda _: self._rank_tasks.pop(puuid, None))
+            self._rank_tasks[key] = task
+            task.add_done_callback(lambda _: self._rank_tasks.pop(key, None))
         return dict(await task)
 
     async def _fetch_rank(self, puuid: str, host: str) -> Row:
@@ -383,11 +436,13 @@ class Crawler:
             return rank_columns(entries, fetched_at)
         entries = await self.client.league_entries(host, puuid)
         fetched_at = utc_now()
-        self.store.save_rank(puuid, entries, fetched_at)
+        if host == platform_host(self.config.platform):
+            # A player who moved is unranked on the old platform; do not remember that.
+            self.store.save_rank(puuid, entries, fetched_at)
         return rank_columns(entries, fetched_at)
 
     async def _mastery(self, puuid: str, champion_id: int, host: str) -> Row:
-        key = (puuid, champion_id)
+        key = (puuid, champion_id, host)
         task = self._mastery_tasks.get(key)
         if task is None:
             task = asyncio.ensure_future(self._fetch_mastery(puuid, champion_id, host))
@@ -402,7 +457,8 @@ class Crawler:
             return mastery_columns(mastery)
         mastery = await self.client.champion_mastery(host, puuid, champion_id)
         fetched_at = utc_now()
-        self.store.save_mastery(puuid, champion_id, mastery, fetched_at)
+        if host == platform_host(self.config.platform):  # as for ranks above
+            self.store.save_mastery(puuid, champion_id, mastery, fetched_at)
         return mastery_columns(mastery)
 
     # ------------------------------------------------------------ progress
@@ -425,7 +481,47 @@ class Crawler:
             self.stats.skipped,
             self.stats.failed,
             self.stats.players,
-            self.store.pending_players(),
+            self.pending_players(),
             requests,
             throttled,
         )
+
+
+RANK_AND_MASTERY = (*rank_columns([], ""), *mastery_columns(None))
+
+
+async def rebuild(store: Store, static: StaticDataProvider | None = None) -> tuple[int, int]:
+    """Derive all rows again from the raw JSON kept by ``--keep-raw``, without the Riot API.
+
+    Fills columns and tables added after the data was collected. Rank and mastery are not
+    part of the match payload, so their stored values are carried over. Returns the number
+    of rebuilt matches and of matches that have no raw JSON.
+    """
+    saved_versions: set[str] = set()
+    match_ids = store.raw_match_ids()
+    for match_id in match_ids:
+        match, timeline = store.raw_match(match_id)
+        data = StaticData()
+        if static is not None:
+            data = await static.for_patch(patch_of(match["info"].get("gameVersion")))
+            if not data.complete:
+                raise StaticDataError(
+                    "Data Dragon is unavailable, so item and rune names would be lost. Try again "
+                    "later, or pass --no-static to rebuild with IDs only."
+                )
+            if data.version and data.version not in saved_versions:
+                store.save_items(data.items.values())
+                store.save_champions(data.champions)
+                saved_versions.add(data.version)
+        participants = participant_rows(match, timeline, data)
+        kept = store.stored_values(match_id, RANK_AND_MASTERY)
+        for row in participants:
+            row.update(kept.get(row["participant_id"], {}))
+        status = store.match_status(match_id)
+        store.save_match(
+            match_row(match, "collected", None, status[1] if status else utc_now()),
+            participants,
+            team_rows(match, timeline, data),
+            minute_rows(match, timeline),
+        )
+    return len(match_ids), int(store.summary()["matches_collected"]) - len(match_ids)

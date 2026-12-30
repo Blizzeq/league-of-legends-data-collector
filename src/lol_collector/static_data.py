@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ log = logging.getLogger(__name__)
 DDRAGON_URL = "https://ddragon.leagueoflegends.com"
 QUEUES_URL = "https://static.developer.riotgames.com/docs/lol/queues.json"
 RETRY_AFTER_S = 300.0  # how long an incomplete download is reused before trying again
+QUEUES_MAX_AGE_S = 86_400.0  # queues.json has no version in its URL and gains entries
 
 # Used when queues.json cannot be fetched; covers the queues people usually collect.
 FALLBACK_QUEUES: dict[int, str] = {
@@ -38,7 +40,13 @@ FALLBACK_QUEUES: dict[int, str] = {
     720: "ARAM Clash",
     900: "ARURF",
     1700: "Arena",
+    1710: "Arena",
+    1740: "Arena",
+    1750: "Arena",
+    2300: "Brawl",
+    2400: "ARAM: Mayhem",
 }
+ARENA_QUEUES = frozenset({1700, 1710, 1740, 1750})
 
 POSITIONS: dict[str, str] = {
     "TOP": "TOP",
@@ -57,6 +65,10 @@ class Item:
     completed: bool
 
 
+class StaticDataError(RuntimeError):
+    """Data Dragon could not be read although its names are needed."""
+
+
 @dataclass
 class StaticData:
     """Lookup tables for one Data Dragon version. Every lookup falls back gracefully."""
@@ -67,6 +79,10 @@ class StaticData:
     summoner_spells: dict[int, str] = field(default_factory=dict)
     runes: dict[int, str] = field(default_factory=dict)
     queues: dict[int, str] = field(default_factory=lambda: dict(FALLBACK_QUEUES))
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.champions and self.items and self.summoner_spells and self.runes)
 
     def champion_name(self, champion_id: int | None, fallback: str | None = None) -> str | None:
         if champion_id is None:
@@ -94,13 +110,20 @@ class StaticData:
 
 
 def _is_completed_item(data: dict[str, Any]) -> bool:
-    """Legendary items and boots: what players build, as opposed to components."""
+    """Legendary items and boots: what players build, as opposed to components.
+
+    Items that cannot be bought count when another item turns into them, such as
+    Muramana (from Manamune) or the boots upgraded by a role quest.
+    """
     tags = set(data.get("tags", []))
-    if tags & {"Consumable", "Trinket"} or not data.get("gold", {}).get("purchasable", True):
+    gold = data.get("gold", {})
+    if tags & {"Consumable", "Trinket"}:
         return False
     if "Boots" in tags:
         return int(data.get("depth", 1)) >= 2
-    return not data.get("into") and int(data.get("gold", {}).get("total", 0)) >= 2000
+    if not gold.get("purchasable", True) and not data.get("specialRecipe"):
+        return False
+    return not data.get("into") and int(gold.get("total", 0)) >= 1500
 
 
 def parse_champions(payload: dict[str, Any]) -> dict[int, str]:
@@ -152,6 +175,19 @@ def patch_of(game_version: str | None) -> str | None:
     return ".".join(parts[:2]) if len(parts) >= 2 else None
 
 
+def normalize_patch(patch: str) -> str:
+    """Accept both patch numbers in use and return the one found in the data.
+
+    Riot announces patches by year (26.24) while ``gameVersion`` and Data Dragon keep
+    the old count (16.24). The two have differed by ten since 2025.
+    """
+    major, _, minor = patch.strip().partition(".")
+    if not (major.isdigit() and minor.isdigit()):
+        raise ValueError(f"'{patch}' is not a patch such as 16.24 or 26.24")
+    number = int(major)
+    return f"{number - 10 if number >= 25 else number}.{int(minor)}"
+
+
 class StaticDataProvider:
     """Loads and caches :class:`StaticData` per patch."""
 
@@ -170,17 +206,30 @@ class StaticDataProvider:
         self._queues_url = queues_url
         self._language = language
         self._versions: list[str] | None = None
+        self._versions_until = 0.0
         self._queues: dict[int, str] | None = None
+        self._queues_until = 0.0
         self._by_version: dict[str, StaticData] = {}
         self._incomplete_until: dict[str, float] = {}
         self._lock = asyncio.Lock()  # concurrent workers would download the same files
 
-    async def _get_json(self, url: str, cache_file: Path | None) -> Any | None:
-        if cache_file is not None and cache_file.exists():
-            try:
-                return json.loads(cache_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                log.warning("Ignoring unreadable cache file %s: %s", cache_file, exc)
+    async def _get_json(
+        self, url: str, cache_file: Path | None, max_age_s: float = math.inf
+    ) -> Any | None:
+        """JSON from the cache or ``url``; a stale cache file still serves as a fallback."""
+        if cache_file is None or not cache_file.exists():
+            return await self._download(url, cache_file)
+        if time.time() - cache_file.stat().st_mtime > max_age_s:
+            fresh = await self._download(url, cache_file)
+            if fresh is not None:
+                return fresh
+        try:
+            return json.loads(cache_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("Ignoring unreadable cache file %s: %s", cache_file, exc)
+        return await self._download(url, cache_file)
+
+    async def _download(self, url: str, cache_file: Path | None) -> Any | None:
         try:
             async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                 resp.raise_for_status()
@@ -197,11 +246,13 @@ class StaticDataProvider:
         return payload
 
     async def _versions_list(self) -> list[str]:
-        if self._versions is None:
+        if self._versions is None or time.monotonic() >= self._versions_until:
             payload = await self._get_json(f"{self._ddragon_url}/api/versions.json", None)
             if payload:
                 self._versions = [v for v in payload if isinstance(v, str)]
+                self._versions_until = math.inf
             else:
+                self._versions_until = time.monotonic() + RETRY_AFTER_S
                 cached = self._cache_dir / "ddragon"
                 self._versions = (
                     sorted((p.name for p in cached.iterdir()), key=_version_key, reverse=True)
@@ -211,11 +262,15 @@ class StaticDataProvider:
         return self._versions
 
     async def _queue_names(self) -> dict[int, str]:
-        if self._queues is None:
-            payload = await self._get_json(self._queues_url, self._cache_dir / "queues.json")
-            self._queues = (
-                parse_queues(payload) if isinstance(payload, list) else dict(FALLBACK_QUEUES)
+        if self._queues is None or time.monotonic() >= self._queues_until:
+            payload = await self._get_json(
+                self._queues_url, self._cache_dir / "queues.json", QUEUES_MAX_AGE_S
             )
+            if isinstance(payload, list):
+                self._queues, self._queues_until = parse_queues(payload), math.inf
+            else:
+                self._queues = dict(FALLBACK_QUEUES)
+                self._queues_until = time.monotonic() + RETRY_AFTER_S
         return self._queues
 
     async def resolve_version(self, patch: str | None) -> str | None:

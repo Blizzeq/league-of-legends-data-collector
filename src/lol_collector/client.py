@@ -33,6 +33,10 @@ class AuthenticationError(RiotApiError):
     """The API key was rejected (401/403). Development keys expire after 24 hours."""
 
 
+class ForbiddenError(RiotApiError):
+    """One resource is off limits (403) although the API key itself works."""
+
+
 class RiotClient:
     """Thin async wrapper over the Riot API with rate limiting and retries.
 
@@ -61,6 +65,7 @@ class RiotClient:
         self._owns_session = session is None
         self._app_limiters: dict[str, RateLimiter] = {}
         self._method_limiters: dict[tuple[str, str], RateLimiter] = {}
+        self._last_ok: dict[str, tuple[str, dict[str, Any]]] = {}
         self.requests: Counter[str] = Counter()
         self.rate_limited: Counter[str] = Counter()
 
@@ -124,7 +129,9 @@ class RiotClient:
                 ) as resp:
                     self._learn_limits(resp, app_limiter, method_limiter)
                     if resp.status == 200:
-                        return await resp.json()
+                        payload = await resp.json()
+                        self._last_ok[host] = (url, query)
+                        return payload
                     if resp.status == 404:
                         return None
                     if resp.status == 429:
@@ -133,6 +140,8 @@ class RiotClient:
                         if attempt > self._max_retries:
                             raise RiotApiError("Rate limited too many times", status=429, url=url)
                         continue
+                    if resp.status == 403 and await self._key_still_works(host, app_limiter):
+                        raise ForbiddenError(f"HTTP 403 for {url}", status=403, url=url)
                     if resp.status in (401, 403):
                         raise AuthenticationError(
                             f"Riot API rejected the key ({resp.status}). Development keys "
@@ -159,14 +168,48 @@ class RiotClient:
             log.warning("%s on %s, retry %d in %.1fs", reason, method, attempt, delay)
             await asyncio.sleep(delay)
 
+    async def _key_still_works(self, host: str, app_limiter: RateLimiter) -> bool:
+        """Tell a forbidden resource from a rejected key.
+
+        Riot answers 403 in both cases, e.g. for ARAM: Mayhem matches and for an expired
+        key. Repeating the last request that succeeded on the same host settles it.
+        """
+        if self._session is None or host not in self._last_ok:
+            return False
+        url, query = self._last_ok[host]
+        for _ in range(self._max_retries):
+            await acquire_all(app_limiter)
+            self.requests["key-check"] += 1
+            try:
+                async with self._session.get(
+                    url,
+                    params=query,
+                    timeout=self._timeout,
+                    headers={"X-Riot-Token": self._api_key},
+                ) as resp:
+                    if resp.status in (401, 403):
+                        return False
+                    if resp.status == 429:
+                        app_limiter.block_for(float(resp.headers.get("Retry-After") or 2))
+                        continue
+                    if resp.status not in RETRYABLE_STATUS:
+                        return True
+            except (TimeoutError, aiohttp.ClientError):
+                pass
+            await asyncio.sleep(1)
+        # Undecided: treat the resource as forbidden; a dead key fails the next request.
+        return True
+
     @staticmethod
     def _learn_limits(resp: aiohttp.ClientResponse, app: RateLimiter, method: RateLimiter) -> None:
         app_limits = parse_limits(resp.headers.get("X-App-Rate-Limit"))
         if app_limits:
             app.set_limits(app_limits)
+        app.sync_counts(parse_limits(resp.headers.get("X-App-Rate-Limit-Count")))
         method_limits = parse_limits(resp.headers.get("X-Method-Rate-Limit"))
         if method_limits:
             method.set_limits(method_limits)
+        method.sync_counts(parse_limits(resp.headers.get("X-Method-Rate-Limit-Count")))
 
     def _on_rate_limited(
         self,

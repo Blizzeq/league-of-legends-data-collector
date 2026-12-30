@@ -14,6 +14,7 @@ from lol_collector.transform import (
     MatchFilter,
     game_duration_s,
     mastery_columns,
+    minute_rows,
     participant_rows,
     rank_columns,
     skip_reason,
@@ -516,3 +517,63 @@ def test_mastery_columns_are_none_without_mastery(mastery: Json | None) -> None:
         "mastery_points": None,
         "mastery_last_play_utc": None,
     }
+
+
+def test_minute_rows_count_gold_and_events_up_to_each_minute() -> None:
+    events: list[Json] = [
+        {"type": "CHAMPION_KILL", "killerId": 1, "victimId": 6},
+        {"type": "CHAMPION_KILL", "killerId": 0, "victimId": 2},  # executed: no team scores
+        {"type": "BUILDING_KILL", "buildingType": "TOWER_BUILDING", "teamId": 200},
+        {"type": "ELITE_MONSTER_KILL", "monsterType": "DRAGON", "killerId": 7, "killerTeamId": 200},
+    ]
+    match = _match([{**p, "win": p["teamId"] == 100} for p in _lobby()])
+
+    rows = {r["minute"]: r for r in minute_rows(match, _timeline(GOLD_AT_15, events))}
+
+    assert sorted(rows) == list(range(16))
+    assert rows[11]["blue_kills"] == 0
+    assert (rows[12]["blue_kills"], rows[12]["red_kills"]) == (1, 0)
+    assert (rows[15]["blue_towers"], rows[15]["red_dragons"]) == (1, 1)
+    assert rows[15]["gold_diff"] == 1_400
+    assert rows[15]["blue_win"] is True
+
+
+def test_minute_rows_are_empty_without_a_timeline_or_in_arena() -> None:
+    timeline = _timeline(GOLD_AT_15, [])
+    assert minute_rows(_match(_lobby()), None) == []
+    assert minute_rows(_match(_lobby(), queue_id=1700), timeline) == []
+
+
+def test_arena_shares_use_the_subteam_and_there_are_no_team_rows() -> None:
+    duos = [{**p, "playerSubteamId": (i // 2) + 1, "subteamPlacement": 1} for i, p in
+            enumerate(_lobby())]  # fmt: skip
+    match = _match(duos, queue_id=1700)
+
+    rows = _by_pid(match)
+
+    assert rows[1]["gold_share"] == pytest.approx(12_000 / 21_000, abs=1e-4)
+    assert rows[1]["side"] is None and rows[1]["subteam_id"] == 1
+    assert team_rows(match, None, StaticData()) == []
+
+
+def test_aborted_game_is_skipped() -> None:
+    match = _match(_lobby())
+    match["info"]["endOfGameResult"] = "Abort_TooFewPlayers"
+    assert skip_reason(match, MatchFilter()) == "aborted"
+
+
+def test_quest_slot_item_is_listed_with_the_inventory() -> None:
+    match = _match([_participant(pid, item0=3031, roleBoundItem=3006) for pid in range(1, 11)])
+
+    row = _by_pid(match)[1]
+
+    assert row["role_bound_item"] == 3006
+    assert "Item 3006" in row["items"] and "Item 3031" in row["items"]
+
+
+def test_frames_with_null_fields_do_not_break_the_transform() -> None:
+    timeline = _timeline(GOLD_AT_15, [])
+    timeline["info"]["frames"][3].update(participantFrames=None, events=None)
+    match = _match(_lobby())
+    assert len(participant_rows(match, timeline, StaticData())) == 10
+    assert minute_rows(match, timeline)

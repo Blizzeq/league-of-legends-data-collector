@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from .static_data import POSITIONS, StaticData, patch_of
+from .static_data import ARENA_QUEUES, POSITIONS, StaticData, patch_of
 
 Row = dict[str, Any]
 Json = dict[str, Any]
@@ -68,6 +68,8 @@ def skip_reason(match: Json, flt: MatchFilter) -> str | None:
     participants = info.get("participants") or []
     if len(participants) < 2:
         return "no participants"
+    if str(info.get("endOfGameResult") or "").startswith("Abort"):
+        return "aborted"
     if flt.queues is not None and info.get("queueId") not in flt.queues:
         return f"queue {info.get('queueId')}"
     start_s = (info.get("gameStartTimestamp") or 0) // 1000
@@ -139,7 +141,7 @@ def _frame_at(timeline: Json | None, minute: int) -> Json | None:
 def _participant_frame(frame: Json | None, participant_id: int) -> Json | None:
     if frame is None:
         return None
-    pframe: Json | None = frame.get("participantFrames", {}).get(str(participant_id))
+    pframe: Json | None = (frame.get("participantFrames") or {}).get(str(participant_id))
     return pframe
 
 
@@ -183,7 +185,8 @@ def laning_columns(timeline: Json | None, participant_id: int, opponent_id: int 
 
 def final_stat_columns(timeline: Json | None, participant_id: int) -> Row:
     frames = (timeline or {}).get("info", {}).get("frames", [])
-    pframe = _participant_frame(frames[-1], participant_id) if frames else None
+    found = (_participant_frame(frame, participant_id) for frame in reversed(frames))
+    pframe = next((f for f in found if f), None)
     stats = (pframe or {}).get("championStats", {})
     return {column: stats.get(field) for column, field in FINAL_STATS.items()}
 
@@ -191,7 +194,7 @@ def final_stat_columns(timeline: Json | None, participant_id: int) -> Row:
 def _dragon_souls(timeline: Json | None) -> dict[int, str]:
     souls: dict[int, str] = {}
     for frame in (timeline or {}).get("info", {}).get("frames", []):
-        for event in frame.get("events", []):
+        for event in frame.get("events") or []:
             if event.get("type") == "DRAGON_SOUL_GIVEN" and event.get("teamId"):
                 souls[int(event["teamId"])] = event.get("name")
     return souls
@@ -209,6 +212,70 @@ def _team_gold_at(timeline: Json | None, minute: int, participants: list[Json]) 
     return totals
 
 
+MONSTERS = {
+    "DRAGON": "dragons",
+    "BARON_NASHOR": "barons",
+    "RIFTHERALD": "heralds",
+    "HORDE": "void_grubs",
+}
+RUNNING_COUNTS = ("kills", "towers", *MONSTERS.values())
+
+
+def _count_event(event: Json, team_of: dict[int, int], totals: dict[int, dict[str, int]]) -> None:
+    """Add a timeline event to the running totals of the team that profits from it."""
+    kind = event.get("type")
+    if kind == "CHAMPION_KILL":
+        team, count = team_of.get(event.get("killerId") or 0), "kills"
+    elif kind == "BUILDING_KILL" and event.get("buildingType") == "TOWER_BUILDING":
+        # teamId is the side that lost the turret.
+        team, count = 300 - int(event.get("teamId") or 0), "towers"
+    elif kind == "ELITE_MONSTER_KILL" and event.get("monsterType") in MONSTERS:
+        team = event.get("killerTeamId") or team_of.get(event.get("killerId") or 0)
+        count = MONSTERS[event["monsterType"]]
+    else:
+        return
+    if team in totals:
+        totals[team][count] += 1
+
+
+def minute_rows(match: Json, timeline: Json | None) -> list[Row]:
+    """State of the game at every full minute, blue minus red. Empty without two sides."""
+    info = match["info"]
+    participants = info["participants"]
+    team_of = {p["participantId"]: p["teamId"] for p in participants}
+    if not timeline or info.get("queueId") in ARENA_QUEUES or set(team_of.values()) != {100, 200}:
+        return []
+    blue_win = any(p.get("win") for p in participants if p["teamId"] == 100)
+    totals = {team: dict.fromkeys(RUNNING_COUNTS, 0) for team in (100, 200)}
+    rows: list[Row] = []
+    for frame in timeline.get("info", {}).get("frames", []):
+        for event in frame.get("events") or []:
+            _count_event(event, team_of, totals)
+        minute = round(frame.get("timestamp", 0) / 60_000, 1)
+        # The last frame is written when the Nexus falls, usually between two minutes.
+        if minute != int(minute) or (rows and rows[-1]["minute"] == int(minute)):
+            continue
+        sums = {100: [0, 0, 0], 200: [0, 0, 0]}
+        for pid, team in team_of.items():
+            values = _frame_values(_participant_frame(frame, pid))
+            for i, value in enumerate(values or ()):
+                sums[team][i] += value
+        row: Row = {
+            "match_id": match["metadata"]["matchId"],
+            "minute": int(minute),
+            "queue_id": info.get("queueId"),
+            "patch": patch_of(info.get("gameVersion")),
+            "blue_win": blue_win,
+        }
+        for i, stat in enumerate(("gold", "cs", "xp")):
+            row[f"{stat}_diff"] = sums[100][i] - sums[200][i]
+        for count in RUNNING_COUNTS:
+            row[f"blue_{count}"] = totals[100][count]
+            row[f"red_{count}"] = totals[200][count]
+        rows.append(row)
+    return rows
+
+
 # ----------------------------------------------------------------- participants
 
 
@@ -218,6 +285,11 @@ def _riot_id(p: Json) -> str | None:
     if name and tag:
         return f"{name}#{tag}"
     return name or p.get("summonerName") or None
+
+
+def _assigned_position(p: Json) -> str | None:
+    value = str(p.get("positionAssignedByMatchmaking") or "").upper()
+    return POSITIONS.get(value, value) or None
 
 
 def _runes(p: Json, static: StaticData) -> Row:
@@ -232,6 +304,12 @@ def _runes(p: Json, static: StaticData) -> Row:
     }
 
 
+def _group(p: Json) -> tuple[str, int]:
+    """The players a player shares gold and kills with: the subteam in Arena, else the team."""
+    subteam = p.get("playerSubteamId")
+    return ("subteam", int(subteam)) if subteam else ("team", int(p["teamId"]))
+
+
 def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> list[Row]:
     """One row per player. Rank and mastery columns are added later by the crawler."""
     info = match["info"]
@@ -239,11 +317,12 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
     duration = context["game_duration_s"]
     participants = info["participants"]
 
-    team_kills: dict[int, int] = {}
-    team_gold: dict[int, int] = {}
-    team_damage: dict[int, int] = {}
+    arena = info.get("queueId") in ARENA_QUEUES
+    team_kills: dict[tuple[str, int], int] = {}
+    team_gold: dict[tuple[str, int], int] = {}
+    team_damage: dict[tuple[str, int], int] = {}
     for p in participants:
-        t = p["teamId"]
+        t = _group(p)
         team_kills[t] = team_kills.get(t, 0) + int(p.get("kills", 0))
         team_gold[t] = team_gold.get(t, 0) + int(p.get("goldEarned", 0))
         team_damage[t] = team_damage.get(t, 0) + int(p.get("totalDamageDealtToChampions", 0))
@@ -253,6 +332,8 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
     for p in participants:
         pid = p["participantId"]
         team_id = p["teamId"]
+        group = _group(p)
+        quest_item = int(p.get("roleBoundItem") or 0)
         challenges = p.get("challenges") or {}
         kills, deaths, assists = (int(p.get(k, 0)) for k in ("kills", "deaths", "assists"))
         cs = int(p.get("totalMinionsKilled", 0)) + int(p.get("neutralMinionsKilled", 0))
@@ -268,9 +349,14 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
                 "riot_id": _riot_id(p),
                 "summoner_level": p.get("summonerLevel"),
                 "team_id": team_id,
-                "side": SIDES.get(team_id),
+                "side": None if arena else SIDES.get(team_id),
+                "subteam_id": p.get("playerSubteamId") or None,
+                "placement": p.get("placement") or None,
                 "win": bool(p.get("win")),
+                "ended_in_surrender": p.get("gameEndedInSurrender"),
                 "position": POSITIONS.get(p.get("teamPosition") or ""),
+                "position_assigned": _assigned_position(p),
+                "role_preferences": p.get("selectedRolePreferences") or None,
                 "champion_id": p.get("championId"),
                 "champion_name": static.champion_name(p.get("championId"), p.get("championName")),
                 "champion_level": p.get("champLevel"),
@@ -278,7 +364,7 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
                 "deaths": deaths,
                 "assists": assists,
                 "kda": round((kills + assists) / max(1, deaths), 4),
-                "kill_participation": _ratio(kills + assists, team_kills[team_id]),
+                "kill_participation": _ratio(kills + assists, team_kills[group]),
                 "solo_kills": challenges.get("soloKills"),
                 "largest_multikill": p.get("largestMultiKill"),
                 "penta_kills": p.get("pentaKills"),
@@ -288,10 +374,10 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
                 "cs_per_min": _per_min(cs, duration),
                 "gold_earned": gold,
                 "gold_per_min": _per_min(gold, duration),
-                "gold_share": _ratio(gold, team_gold[team_id]),
+                "gold_share": _ratio(gold, team_gold[group]),
                 "damage_to_champions": damage,
                 "damage_per_min": _per_min(damage, duration),
-                "damage_share": _ratio(damage, team_damage[team_id]),
+                "damage_share": _ratio(damage, team_damage[group]),
                 "physical_damage_to_champions": p.get("physicalDamageDealtToChampions"),
                 "magic_damage_to_champions": p.get("magicDamageDealtToChampions"),
                 "true_damage_to_champions": p.get("trueDamageDealtToChampions"),
@@ -299,6 +385,7 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
                 "damage_mitigated": p.get("damageSelfMitigated"),
                 "damage_to_buildings": p.get("damageDealtToBuildings"),
                 "damage_to_objectives": p.get("damageDealtToObjectives"),
+                "damage_to_epic_monsters": p.get("damageDealtToEpicMonsters"),
                 "heals_on_teammates": p.get("totalHealsOnTeammates"),
                 "shields_on_teammates": p.get("totalDamageShieldedOnTeammates"),
                 "time_ccing_others_s": p.get("timeCCingOthers"),
@@ -323,8 +410,9 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
                 or None,
                 **_runes(p, static),
                 **{f"item{i}": item_ids[i] for i in range(7)},
-                "items": " | ".join(static.item_name(i) for i in item_ids[:6] if i) or None,
-                "role_bound_item": p.get("roleBoundItem") or None,
+                "items": " | ".join(static.item_name(i) for i in [*item_ids[:6], quest_item] if i)
+                or None,
+                "role_bound_item": quest_item or None,
             }
         )
         row.update(laning_columns(timeline, pid, opponents.get(pid)))
@@ -337,7 +425,10 @@ def participant_rows(match: Json, timeline: Json | None, static: StaticData) -> 
 
 
 def team_rows(match: Json, timeline: Json | None, static: StaticData) -> list[Row]:
+    """One row per side. Arena has no sides, only subteams, and gets no rows."""
     info = match["info"]
+    if info.get("queueId") in ARENA_QUEUES:
+        return []
     context = match_context(match, static)
     participants = info["participants"]
     names_in_game = {p.get("championId"): p.get("championName") for p in participants}

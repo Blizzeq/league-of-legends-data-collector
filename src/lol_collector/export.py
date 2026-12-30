@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -71,7 +72,13 @@ def export_tables(store: Store, out_dir: Path, fmt: str, tables: Iterable[str]) 
     paths = []
     for table in tables:
         path = out_dir / f"{table}.{fmt}"
-        rows = writers[fmt](store, table, path)
+        partial = path.with_name(f".{path.name}.partial")
+        try:
+            rows = writers[fmt](store, table, partial)
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
+        os.replace(partial, path)  # an interrupted export never replaces a good file
         log.info("Wrote %s rows to %s", f"{rows:,}", path)
         paths.append(path)
     return paths

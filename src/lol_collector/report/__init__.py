@@ -1,11 +1,8 @@
-"""Excel report built from a collector database."""
+"""Reports built from a collector database. The Excel workbook is assembled here."""
 
 from __future__ import annotations
 
 import logging
-import os
-from collections.abc import Sequence
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,81 +10,54 @@ import pandas as pd
 
 from .. import __version__
 from ..columns import TABLES
-from ..export import read_frame
+from ..demo import PLATFORM as DEMO_PLATFORM
 from ..storage import Store
 from . import analytics as an
+from . import winprob
+from .common import RIOT_DISCLAIMER, ReportError, ReportOptions, replacing, select_data
 from .excel import Report
+from .html import build_html_report
+
+__all__ = ["ReportError", "ReportOptions", "build_html_report", "build_report"]
 
 log = logging.getLogger(__name__)
 
-RIOT_DISCLAIMER = (
-    "lol-data-collector isn't endorsed by Riot Games and doesn't reflect the views or opinions "
-    "of Riot Games or anyone officially involved in producing or managing Riot Games properties. "
-    "Riot Games, and all associated properties are trademarks or registered trademarks of "
-    "Riot Games, Inc."
-)
 TOP_N = 15
-
-
-class ReportError(RuntimeError):
-    """The report cannot be built from the selected data."""
-
-
-@dataclass(frozen=True)
-class ReportOptions:
-    player: str | None = None
-    patches: Sequence[str] = field(default_factory=tuple)
-    queues: Sequence[int] = field(default_factory=tuple)
-    min_games: int = 10
-    max_data_rows: int = 20_000
-
-
-def load_dataset(store: Store) -> an.Dataset:
-    conn = store.connection()
-    items = pd.read_sql_query("SELECT item_id, name, gold_total, completed FROM items", conn)
-    champions = pd.read_sql_query("SELECT champion_id, name FROM champions", conn)
-    data = an.Dataset(
-        read_frame(store, "participants"), read_frame(store, "teams"), items, champions
-    )
-    return an.with_canonical_names(data)
+MAX_EXCEL_ROWS = 1_048_575  # below the header row
 
 
 def build_report(store: Store, out: Path, options: ReportOptions) -> Path:
-    full = load_dataset(store)
-    if full.participants.empty:
-        raise ReportError("The database has no collected matches yet. Run 'lol-collector collect'.")
-    data = an.filter_dataset(full, list(options.patches), list(options.queues))
-    if data.participants.empty:
-        raise ReportError("No collected matches match the report filters.")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # Build next to the target and move it into place, so an interrupted run never
-    # leaves (or overwrites a good report with) a partial workbook.
-    partial = out.with_name(f".{out.name}.partial")
-    report = Report(str(partial))
-    try:
-        _overview(report, data, options)
-        if options.player:
-            profile = an.player_profile(data, options.player)
-            if profile is None:
-                log.warning("Player %s not found in the data; skipping the player sheet.",
-                            options.player)  # fmt: skip
-            else:
-                _player(report, profile)
-        _champions(report, data, options)
-        _matchups(report, data, options)
-        _roles(report, data)
-        _objectives(report, data)
-        _items(report, data, options)
-        if options.max_data_rows:
-            _data(report, data, options.max_data_rows)
-        _glossary(report)
-        report.close()
-    except BaseException:
-        report.book.fileclosed = True  # do not write the partial workbook on exit
-        partial.unlink(missing_ok=True)
-        raise
-    os.replace(partial, out)
+    """Write the Excel workbook."""
+    data = select_data(store, options)
+    with replacing(out) as partial:
+        report = Report(str(partial))
+        try:
+            _sheets(report, data, options)
+            report.close()
+        except BaseException:
+            report.book.fileclosed = True  # do not write the partial workbook on exit
+            raise
     return out
+
+
+def _sheets(report: Report, data: an.Dataset, options: ReportOptions) -> None:
+    _overview(report, data, options)
+    if options.player:
+        profile = an.player_profile(data, options.player)
+        if profile is None:
+            log.warning("Player %s not found in the data; skipping the player sheet.",
+                        options.player)  # fmt: skip
+        else:
+            _player(report, profile)
+    _champions(report, data, options)
+    _matchups(report, data, options)
+    _roles(report, data)
+    _objectives(report, data)
+    _leads(report, data)
+    _items(report, data, options)
+    if options.max_data_rows:
+        _data(report, data, options.max_data_rows)
+    _glossary(report)
 
 
 # ------------------------------------------------------------------ sheets
@@ -105,6 +75,9 @@ def _overview(report: Report, data: an.Dataset, options: ReportOptions) -> None:
     if options.queues:
         filters.append("queues " + ", ".join(map(str, options.queues)))
     subtitle = f"{stats['Queues']} | {stats['Platforms']} | generated {generated}"
+    synthetic = DEMO_PLATFORM in stats["Platforms"].split(", ")
+    if synthetic:
+        subtitle = f"SYNTHETIC DEMO DATA, not real statistics | {subtitle}"
     if filters:
         subtitle += " | filtered to " + "; ".join(filters)
     row = report.heading(ws, "League of Legends match report", subtitle)
@@ -168,18 +141,20 @@ def _overview(report: Report, data: an.Dataset, options: ReportOptions) -> None:
     note_row = table_row + max(len(patches), len(lengths), len(tiers), 1) + 3
     ws.write(note_row, 1, "About this report", report.section)
     notes = [
-        f"Built by lol-data-collector {__version__} from Riot Games API data.",
+        f"Built by lol-data-collector {__version__} from "
+        + ("simulated matches." if synthetic else "Riot Games API data."),
         "Rank and mastery columns are snapshots taken when the data was collected, "
         "not at game time.",
         "Win rate intervals are 95% Wilson score intervals: small samples get wide intervals.",
         "KDA in summary tables is (kills + assists) / deaths over all games of the group.",
     ]
     rows = len(data.participants)
+    max_rows = min(options.max_data_rows, MAX_EXCEL_ROWS)
     if not options.max_data_rows:
         notes.append("The Data sheet was left out; use lol-collector export for the rows.")
-    elif rows > options.max_data_rows:
+    elif rows > max_rows:
         notes.append(
-            f"The Data sheet holds the latest {options.max_data_rows:,} of {rows:,} player rows; "
+            f"The Data sheet holds the latest {max_rows:,} of {rows:,} player rows; "
             "use lol-collector export for all of them."
         )
     notes.append(RIOT_DISCLAIMER)
@@ -274,11 +249,37 @@ def _objectives(report: Report, data: an.Dataset) -> None:
                  empty_message="No dragon souls recorded (timelines disabled?).")  # fmt: skip
 
 
+def _leads(report: Report, data: an.Dataset) -> None:
+    ws = report.sheet("Leads")
+    row = report.heading(
+        ws, "What a gold lead is worth",
+        "How often the side that is ahead in gold goes on to win, by minute and size of the lead.",
+    )  # fmt: skip
+    if data.minutes.empty:
+        ws.write(row, 1, "No timeline data: collected with --no-timeline or an older version "
+                 "(see lol-collector rebuild).", report.muted)  # fmt: skip
+        return
+    row = report.table(ws, winprob.lead_conversion(data.minutes), row,
+                       win_rate_columns=["win_rate"])  # fmt: skip
+    model = winprob.win_model(data.minutes)
+    if model is None:
+        ws.write(row, 1, f"The model needs at least {winprob.MIN_MATCHES} matches that reached "
+                 f"{winprob.MODEL_MINUTE}:00.", report.muted)  # fmt: skip
+        return
+    row = report.table(ws, model.effects, row,
+                       title=f"Odds of winning per advantage at {model.minute}:00, others equal",
+                       formats=dict.fromkeys(("odds_ratio", "low", "high"), "0.00"))  # fmt: skip
+    report.table(ws, model.scores, row,
+                 title=f"Model quality, 5-fold cross-validation over {model.matches:,} matches",
+                 formats=dict.fromkeys(("log_loss", "brier", "auc"), "0.000"))  # fmt: skip
+
+
 def _items(report: Report, data: an.Dataset, options: ReportOptions) -> None:
     ws = report.sheet("Items")
     row = report.heading(
         ws, "Items",
-        "Completed items in final inventories. Pick rate is per player-game.",
+        "Completed items in final inventories, role quest slot included. Pick rate is per "
+        "player-game. Arena is left out.",
     )  # fmt: skip
     if data.items.empty:
         ws.write(row, 1, "Item details are unavailable: the data was collected with --no-static "
@@ -347,6 +348,7 @@ def _player(report: Report, profile: an.PlayerProfile) -> None:
 
 def _data(report: Report, data: an.Dataset, max_rows: int) -> None:
     ws = report.sheet("Data", dashboard=False)
+    max_rows = min(max_rows, MAX_EXCEL_ROWS)
     frame = data.participants.sort_values(["game_start_utc", "match_id", "participant_id"])
     if len(frame) > max_rows:
         log.info("Data sheet limited to the latest %s of %s rows (use export for all).",
@@ -361,7 +363,7 @@ def _data(report: Report, data: an.Dataset, max_rows: int) -> None:
 def _glossary(report: Report) -> None:
     ws = report.sheet("Glossary")
     row = report.heading(ws, "Glossary", "Columns of the Data sheet and of the CSV exports.")
-    for table in ("participants", "teams", "matches"):
+    for table in ("participants", "teams", "minutes", "matches"):
         frame = pd.DataFrame(
             [(c.name, c.kind, c.description) for c in TABLES[table]],
             columns=["column", "type", "description"],

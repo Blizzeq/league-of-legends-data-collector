@@ -55,9 +55,14 @@ PARTICIPANT_COLUMNS: tuple[Column, ...] = MATCH_CONTEXT + _cols(
     ("riot_id", "str", "Riot ID at the time of the game, GameName#TAG."),
     ("summoner_level", "int", "Account level."),
     ("team_id", "int", "100 = blue side, 200 = red side."),
-    ("side", "str", "blue or red."),
+    ("side", "str", "blue or red (empty in Arena)."),
+    ("subteam_id", "int", "Arena only: the player's subteam."),
+    ("placement", "int", "Arena only: final placement of the subteam."),
     ("win", "bool", "Whether the player's team won."),
-    ("position", "str", "Assigned role: TOP, JUNGLE, MID, BOT or SUPPORT (from teamPosition)."),
+    ("ended_in_surrender", "bool", "The game ended by a surrender vote."),
+    ("position", "str", "Role played: TOP, JUNGLE, MID, BOT or SUPPORT (from teamPosition)."),
+    ("position_assigned", "str", "Role given by matchmaking (undocumented field, new in 2026)."),
+    ("role_preferences", "str", "Roles the player queued for, as reported (undocumented field)."),
     ("champion_id", "int", "Champion ID."),
     ("champion_name", "str", "Champion display name."),
     ("champion_level", "int", "Champion level at the end of the game."),
@@ -66,7 +71,11 @@ PARTICIPANT_COLUMNS: tuple[Column, ...] = MATCH_CONTEXT + _cols(
     ("deaths", "int", "Deaths."),
     ("assists", "int", "Assists."),
     ("kda", "float", "(kills + assists) / max(1, deaths)."),
-    ("kill_participation", "pct", "(kills + assists) / team kills."),
+    (
+        "kill_participation",
+        "pct",
+        "(kills + assists) / team kills. In Arena the team is the subteam, here and below.",
+    ),
     ("solo_kills", "int", "Kills without assistance from allies (challenges)."),
     ("largest_multikill", "int", "Largest multikill (2 = double ... 5 = penta)."),
     ("penta_kills", "int", "Pentakills."),
@@ -89,6 +98,7 @@ PARTICIPANT_COLUMNS: tuple[Column, ...] = MATCH_CONTEXT + _cols(
     ("damage_mitigated", "int", "Damage mitigated by the player's own resistances and shields."),
     ("damage_to_buildings", "int", "Damage dealt to turrets and inhibitors."),
     ("damage_to_objectives", "int", "Damage dealt to epic monsters and buildings."),
+    ("damage_to_epic_monsters", "int", "Damage dealt to dragons, Baron and other epic monsters."),
     ("heals_on_teammates", "int", "Healing done on teammates."),
     ("shields_on_teammates", "int", "Damage shielded on teammates."),
     (
@@ -119,8 +129,12 @@ PARTICIPANT_COLUMNS: tuple[Column, ...] = MATCH_CONTEXT + _cols(
     ("item4", "int", "Item ID in slot 4."),
     ("item5", "int", "Item ID in slot 5."),
     ("item6", "int", "Item ID in slot 6 (trinket)."),
-    ("items", "str", "Names of the final items in slots 0-5."),
-    ("role_bound_item", "int", "Role-bound item ID, when the game mode has one."),
+    ("items", "str", "Names of the final items in slots 0-5 and the role quest slot."),
+    (
+        "role_bound_item",
+        "int",
+        "Item in the role quest slot (patch 16.1+), e.g. a bot laner's boots.",
+    ),
     # laning phase (timeline)
     ("gold_at_10", "int", "Total gold at 10:00."),
     ("cs_at_10", "int", "Creep score at 10:00."),
@@ -178,7 +192,7 @@ TEAM_COLUMNS: tuple[Column, ...] = MATCH_CONTEXT + _cols(
     ("barons", "int", "Barons killed."),
     ("heralds", "int", "Rift Heralds killed."),
     ("void_grubs", "int", "Void Grubs killed."),
-    ("atakhan", "int", "Atakhan kills (0 or 1)."),
+    ("atakhan", "int", "Atakhan kills (0 or 1). Removed from the game in patch 16.1."),
     ("first_blood", "bool", "Team drew first blood."),
     ("first_tower", "bool", "Team destroyed the first turret."),
     ("first_dragon", "bool", "Team killed the first dragon."),
@@ -189,10 +203,10 @@ TEAM_COLUMNS: tuple[Column, ...] = MATCH_CONTEXT + _cols(
     (
         "feat_first_blood",
         "int",
-        "Feats of Warfare: featState of FIRST_BLOOD as reported (undocumented scale).",
+        "Feats of Strength (2025 only): featState of FIRST_BLOOD as reported.",
     ),
-    ("feat_first_turret", "int", "Feats of Warfare: featState of FIRST_TURRET as reported."),
-    ("feat_epic_monsters", "int", "Feats of Warfare: featState of EPIC_MONSTER_KILL as reported."),
+    ("feat_first_turret", "int", "Feats of Strength: featState of FIRST_TURRET."),
+    ("feat_epic_monsters", "int", "Feats of Strength: featState of EPIC_MONSTER_KILL."),
     ("gold_diff_at_15", "int", "Team gold minus enemy team gold at 15:00 (timeline)."),
     ("bans", "str", "Banned champions, in pick-turn order."),
     ("ban_ids", "str", "Banned champion IDs, comma-separated, in pick-turn order."),
@@ -210,10 +224,34 @@ MATCH_COLUMNS: tuple[Column, ...] = _cols(
     ("collected_at_utc", "datetime", "When the collector processed the match."),
 )
 
+MINUTE_COLUMNS: tuple[Column, ...] = _cols(
+    ("match_id", "str", "Match ID."),
+    ("minute", "int", "Game minute, from 0."),
+    ("queue_id", "int", "Queue ID."),
+    ("patch", "str", "Patch, major.minor."),
+    ("blue_win", "bool", "Whether blue side won the match."),
+    ("gold_diff", "int", "Total gold, blue minus red."),
+    ("cs_diff", "int", "Creep score, blue minus red."),
+    ("xp_diff", "int", "Experience, blue minus red."),
+    ("blue_kills", "int", "Champion kills by blue side so far."),
+    ("red_kills", "int", "Champion kills by red side so far."),
+    ("blue_towers", "int", "Turrets destroyed by blue side so far."),
+    ("red_towers", "int", "Turrets destroyed by red side so far."),
+    ("blue_dragons", "int", "Dragons killed by blue side so far."),
+    ("red_dragons", "int", "Dragons killed by red side so far."),
+    ("blue_barons", "int", "Barons killed by blue side so far."),
+    ("red_barons", "int", "Barons killed by red side so far."),
+    ("blue_heralds", "int", "Rift Heralds killed by blue side so far."),
+    ("red_heralds", "int", "Rift Heralds killed by red side so far."),
+    ("blue_void_grubs", "int", "Void Grubs killed by blue side so far."),
+    ("red_void_grubs", "int", "Void Grubs killed by red side so far."),
+)
+
 TABLES: dict[str, tuple[Column, ...]] = {
     "matches": MATCH_COLUMNS,
     "participants": PARTICIPANT_COLUMNS,
     "teams": TEAM_COLUMNS,
+    "minutes": MINUTE_COLUMNS,
 }
 
 
@@ -228,7 +266,7 @@ def data_dictionary_markdown() -> str:
         "Empty values mean the information was not available (feature disabled, field",
         "missing for that queue, or the game ended before the timestamp).",
     ]
-    for table in ("participants", "teams", "matches"):
+    for table in ("participants", "teams", "minutes", "matches"):
         lines += ["", f"## {table}", "", "| Column | Type | Description |", "|---|---|---|"]
         lines += [f"| `{c.name}` | {c.kind} | {c.description} |" for c in TABLES[table]]
     return "\n".join(lines) + "\n"

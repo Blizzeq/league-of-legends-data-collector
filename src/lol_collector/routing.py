@@ -23,10 +23,13 @@ PLATFORM_TO_REGION: dict[str, str] = {
     "SG2": "sea",
     "TW2": "sea",
     "VN2": "sea",
-    # Merged into SG2 on 2025-01-08; kept so older match IDs still route.
+    # Merged into SG2 on 2025-01-08; kept so older match IDs still route (see MERGED).
     "PH2": "sea",
     "TH2": "sea",
 }
+
+# Platforms that no longer answer, and the one that took over their players.
+MERGED: dict[str, str] = {"PH2": "SG2", "TH2": "SG2"}
 
 # account-v1 is served by americas, asia and europe; any of them can look up any account.
 ACCOUNT_REGION: dict[str, str] = {
@@ -52,7 +55,8 @@ def normalize_platform(platform: str) -> str:
 
 def platform_host(platform: str) -> str:
     """Routing value for platform endpoints, e.g. ``"EUW1"`` -> ``"euw1"``."""
-    return normalize_platform(platform).lower()
+    value = normalize_platform(platform)
+    return MERGED.get(value, value).lower()
 
 
 def match_region(platform: str) -> str:

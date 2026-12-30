@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lol-data-collector"
-description = "Collect League of Legends match data from the Riot Games API and turn it into datasets and Excel reports."
+description = "Collect League of Legends match data from the Riot Games API and turn it into datasets and interactive reports."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,6 +13,7 @@ requires-python = ">=3.11"
 dynamic = ["version"]
 dependencies = [
     "aiohttp>=3.10",
+    "numpy>=1.26",
     "pandas>=2.2",
     "xlsxwriter>=3.2",
 ]
@@ -37,6 +38,9 @@ version = { attr = "lol_collector.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"lol_collector.report" = ["assets/*"]
 
 [tool.black]
 line-length = 100

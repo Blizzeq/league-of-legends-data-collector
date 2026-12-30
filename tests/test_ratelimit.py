@@ -171,3 +171,15 @@ async def test_acquire_all_dates_the_request_after_every_wait(
     assert sleeps == [0.5]
     assert app.wait_time(1.0) == 0  # one app request at t=0, one at t=1.0: room for another
     assert app.wait_time(1.0 + 1e-9) == 0
+
+
+async def test_usage_reported_by_riot_counts_against_the_limit(
+    clock: FakeClock, sleeps: list[float]
+) -> None:
+    """After a restart the local log is empty although the key's budget is spent."""
+    limiter = RateLimiter(parse_limits("100:120"), clock=clock)
+    limiter.sync_counts(parse_limits("100:120"))
+
+    await ratelimit.acquire_all(limiter)
+
+    assert sum(sleeps) == pytest.approx(120, abs=1)

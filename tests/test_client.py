@@ -8,7 +8,7 @@ import pytest
 from fakeriot import World
 
 from lol_collector import client as client_module
-from lol_collector.client import AuthenticationError, RiotApiError, RiotClient
+from lol_collector.client import AuthenticationError, ForbiddenError, RiotApiError, RiotClient
 from lol_collector.ratelimit import DEFAULT_APP_LIMITS
 
 if TYPE_CHECKING:
@@ -183,3 +183,25 @@ async def test_truncated_response_is_retried(
     assert account["puuid"] == world.player("p0").puuid
     assert len(fake_api.riot.requests) == 2
     assert len(sleeps) == 1
+
+
+async def test_403_after_a_success_means_the_resource_is_forbidden(
+    fake_api: FakeApi, world: World
+) -> None:
+    first, second = list(world.matches)[:2]
+    fake_api.riot.forbidden = {second}
+    async with fake_api.client() as client:
+        assert await client.match("europe", first)
+        with pytest.raises(ForbiddenError):
+            await client.match("europe", second)
+
+
+async def test_403_after_a_success_with_a_dead_key_is_an_authentication_error(
+    fake_api: FakeApi, world: World
+) -> None:
+    first, second = list(world.matches)[:2]
+    async with fake_api.client() as client:
+        assert await client.match("europe", first)
+        fake_api.riot.reject_key = True
+        with pytest.raises(AuthenticationError):
+            await client.match("europe", second)

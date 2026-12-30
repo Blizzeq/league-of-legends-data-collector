@@ -229,6 +229,7 @@ async def test_report_writes_workbook_with_player_sheet(collected_db: Path, tmp_
         "Matchups",
         "Roles",
         "Objectives",
+        "Leads",
         "Items",
         "Data",
         "Glossary",
@@ -240,7 +241,7 @@ async def test_report_defaults_to_dated_file_under_reports(
 ) -> None:
     assert main(["report", "--db", str(collected_db)]) == 0
 
-    assert (tmp_path / "reports" / f"lol-report-{date.today():%Y%m%d}.xlsx").is_file()
+    assert (tmp_path / "reports" / f"lol-report-{date.today():%Y%m%d}.html").is_file()
 
 
 async def test_report_with_no_matching_games_returns_1(collected_db: Path, tmp_path: Path) -> None:
@@ -292,3 +293,31 @@ async def test_export_into_a_path_blocked_by_a_file_returns_1(
     blocker.write_text("not a directory", encoding="utf-8")
 
     assert main(["export", "--db", str(collected_db), "-o", str(blocker / "out")]) == 1
+
+
+def test_dotenv_reads_quoted_values_with_comments_and_skips_empty_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _unset_env(monkeypatch, "RIOT_TEST_KEY")
+    path = tmp_path / ".env"
+    path.write_text('=orphan\nRIOT_TEST_KEY="RGAPI-abc"\t# expires tomorrow\n', encoding="utf-8")
+
+    load_dotenv(path)
+
+    assert os.environ["RIOT_TEST_KEY"] == "RGAPI-abc"
+
+
+@pytest.mark.parametrize("platform", ["PH2", "TH2"])
+def test_merged_platform_points_to_sg2(platform: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["collect", "-p", platform])
+    assert "SG2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("command", "database"),
+    [("collect -p KR", "lol"), ("report", "lol"), ("info", "lol"), ("demo", "demo")],
+)
+def test_only_the_demo_command_defaults_to_the_demo_database(command: str, database: str) -> None:
+    args = build_parser().parse_args(command.split())
+    assert args.db == Path("data") / f"{database}.sqlite3"

@@ -7,6 +7,7 @@ from lol_collector.routing import (
     match_region,
     normalize_platform,
     platform_from_match_id,
+    platform_host,
 )
 
 DOCUMENTED: dict[str, tuple[str, ...]] = {
@@ -74,3 +75,8 @@ def test_platform_from_match_id_rejects_ids_without_separator(match_id: str) -> 
 def test_platform_from_match_id_rejects_unknown_prefix(match_id: str) -> None:
     with pytest.raises(ValueError, match="Unknown platform"):
         platform_from_match_id(match_id)
+
+
+@pytest.mark.parametrize("platform", ["PH2", "TH2"])
+def test_merged_platforms_are_served_by_the_sg2_host(platform: str) -> None:
+    assert platform_host(platform) == platform_host("SG2")

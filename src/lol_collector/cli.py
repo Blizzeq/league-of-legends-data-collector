@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import signal
 import sqlite3
 import sys
@@ -18,16 +19,17 @@ import aiohttp
 
 from . import __version__
 from .client import RiotApiError, RiotClient
-from .crawler import CrawlConfig, Crawler, SeedError
+from .crawler import CrawlConfig, Crawler, SeedError, rebuild
 from .export import ExportError, export_tables
-from .routing import UnknownPlatformError, normalize_platform
-from .static_data import StaticDataProvider
+from .routing import MERGED, UnknownPlatformError, normalize_platform
+from .static_data import StaticDataError, StaticDataProvider, normalize_patch
 from .storage import Store
 
 log = logging.getLogger("lol_collector")
 
 DEFAULT_DB = Path("data/lol.sqlite3")
-QUEUE_PRESETS = {
+DEMO_DB = Path("data/demo.sqlite3")
+QUEUE_PRESETS: dict[str, int] = {
     "ranked-solo": 420,
     "ranked-flex": 440,
     "draft": 400,
@@ -65,13 +67,14 @@ def load_dotenv(path: Path = Path(".env")) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.removeprefix("export ").partition("=")
-        value = value.strip()
-        if value[:1] in ("'", '"') and value[-1:] == value[:1] and len(value) > 1:
-            value = value[1:-1]
+        key, value = key.strip(), value.strip()
+        quote = value[:1]
+        if quote in ("'", '"') and quote in value[1:]:
+            value = value[1 : value.index(quote, 1)]
         else:
-            value = value.split(" #", 1)[0].strip()
-        if not os.environ.get(key.strip()):
-            os.environ[key.strip()] = value
+            value = re.sub(r"(^|\s)#.*$", "", value).strip()
+        if key and not os.environ.get(key):
+            os.environ[key] = value
 
 
 def parse_queue(value: str) -> int | None:
@@ -97,8 +100,18 @@ def parse_date(value: str) -> int:
 
 def parse_platform(value: str) -> str:
     try:
-        return normalize_platform(value)
+        platform = normalize_platform(value)
     except UnknownPlatformError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if platform in MERGED:
+        raise argparse.ArgumentTypeError(f"{platform} was merged into {MERGED[platform]}")
+    return platform
+
+
+def parse_patch(value: str) -> str:
+    try:
+        return normalize_patch(value)
+    except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
@@ -247,19 +260,27 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--tables",
         nargs="+",
-        choices=["participants", "teams", "matches"],
+        choices=["participants", "teams", "minutes", "matches"],
         default=["participants", "teams"],
     )
 
-    report = sub.add_parser("report", parents=[db_arg], help="build the Excel report")
+    report = sub.add_parser("report", parents=[db_arg], help="build an HTML or Excel report")
+    report.add_argument("-f", "--format", choices=["html", "xlsx"], help="default: html")
     report.add_argument(
-        "-o", "--out", type=Path, help="output .xlsx (default: reports/lol-report-<date>.xlsx)"
+        "-o",
+        "--out",
+        type=Path,
+        help="output .html or .xlsx file (default: reports/lol-report-<date>.html)",
     )
     report.add_argument(
-        "--player", metavar="RIOT_ID", help="add a sheet focused on one player, e.g. 'Name#TAG'"
+        "--player", metavar="RIOT_ID", help="add a section about one player, e.g. 'Name#TAG'"
     )
     report.add_argument(
-        "--patch", action="append", metavar="X.Y", help="only include these patches (repeatable)"
+        "--patch",
+        action="append",
+        type=parse_patch,
+        metavar="X.Y",
+        help="only include these patches, e.g. 26.24 or 16.24 (repeatable)",
     )
     report.add_argument(
         "-q",
@@ -278,7 +299,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-data-rows",
         type=non_negative_int,
         default=20_000,
-        help="rows in the Data sheet; 0 leaves it out (default: 20000)",
+        help="rows in the Data sheet of the workbook; 0 leaves it out (default: 20000)",
+    )
+
+    demo = sub.add_parser(
+        "demo",
+        help="fill a database with synthetic matches, no API key needed",
+        description="Simulate matches and store them like collected ones, to try the reports "
+        "and exports without an API key.",
+    )
+    # Not db_arg with another default: argparse shares the action between all commands.
+    demo.add_argument(
+        "--db", type=Path, default=DEMO_DB, help=f"SQLite database (default: {DEMO_DB})"
+    )
+    demo.add_argument("-n", "--matches", type=positive_int, default=2000, help="default: 2000")
+
+    rebuild_cmd = sub.add_parser(
+        "rebuild",
+        parents=[db_arg],
+        help="derive all rows again from raw JSON stored by --keep-raw",
+        description="Fill columns and tables added by a newer version without downloading the "
+        "matches again. Needs a database collected with --keep-raw.",
+    )
+    rebuild_cmd.add_argument(
+        "--no-static", action="store_true", help="do not download Data Dragon names (IDs only)"
     )
 
     sub.add_parser("info", parents=[db_arg], help="summarise the database")
@@ -318,12 +362,14 @@ async def _collect(args: argparse.Namespace) -> int:
             for spec in args.seed_ladder:
                 seeds += await crawler.ladder_seeds(spec, args.ladder_size)
             if seeds:
-                store.add_seeds(seeds)
+                store.add_seeds(seeds, config.platform)
                 log.info("Queued %d seed players", len(seeds))
-            elif store.pending_players() == 0:
-                raise CliError("Nothing to crawl: pass --seed or --seed-ladder.")
+            elif crawler.pending_players() == 0:
+                raise CliError(
+                    f"Nothing to crawl on {config.platform}: pass --seed or --seed-ladder."
+                )
             else:
-                log.info("Resuming: %d players queued in %s", store.pending_players(), args.db)
+                log.info("Resuming: %d players queued in %s", crawler.pending_players(), args.db)
 
             loop = asyncio.get_running_loop()
 
@@ -361,10 +407,19 @@ def _export(args: argparse.Namespace) -> int:
 
 
 def _report(args: argparse.Namespace) -> int:
-    from .report import ReportError, ReportOptions, build_report  # slow import, load lazily
+    from .report import (  # slow import, load lazily
+        ReportError,
+        ReportOptions,
+        build_html_report,
+        build_report,
+    )
 
     _require_db(args.db)
-    out = args.out or Path("reports") / f"lol-report-{date.today():%Y%m%d}.xlsx"
+    suffix = args.out.suffix.lower().lstrip(".") if args.out else ""
+    fmt = args.format or ("xlsx" if suffix == "xlsx" else "html")
+    if suffix in ("html", "xlsx") and suffix != fmt:
+        raise CliError(f"--format {fmt} does not match the output file {args.out}.")
+    out = args.out or Path("reports") / f"lol-report-{date.today():%Y%m%d}.{fmt}"
     queues = [q for q in (args.queue or []) if q is not None]
     options = ReportOptions(
         player=args.player,
@@ -375,10 +430,37 @@ def _report(args: argparse.Namespace) -> int:
     )
     with Store(args.db) as store:
         try:
-            build_report(store, out, options)
+            build = build_html_report if fmt == "html" else build_report
+            build(store, out, options)
         except ReportError as exc:
             raise CliError(str(exc)) from exc
     log.info("Report written to %s", out)
+    return 0
+
+
+def _demo(args: argparse.Namespace) -> int:
+    from . import demo
+
+    if args.db.exists():
+        raise CliError(f"{args.db} already exists. Delete it or pass another --db.")
+    with Store(args.db) as store:
+        demo.fill(store, args.matches)
+    log.info("Stored %d synthetic matches in %s", args.matches, args.db)
+    log.info(
+        'Next: lol-collector report --db %s --player "%s"', args.db.as_posix(), demo.DEMO_PLAYER
+    )
+    return 0
+
+
+async def _rebuild(args: argparse.Namespace) -> int:
+    _require_db(args.db)
+    with Store(args.db) as store:
+        async with aiohttp.ClientSession() as http:
+            static = None if args.no_static else StaticDataProvider(http, args.db.parent / "cache")
+            rebuilt, without_raw = await rebuild(store, static)
+    if not rebuilt:
+        raise CliError(f"{args.db} holds no raw JSON. Collect with --keep-raw to use rebuild.")
+    log.info("Rebuilt %d matches, %d have no raw JSON", rebuilt, without_raw)
     return 0
 
 
@@ -393,7 +475,6 @@ def _info(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    load_dotenv()
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=args.log_level,
@@ -401,14 +482,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     try:
+        load_dotenv()
         if args.command == "collect":
             return asyncio.run(_collect(args))
         if args.command == "export":
             return _export(args)
         if args.command == "report":
             return _report(args)
+        if args.command == "demo":
+            return _demo(args)
+        if args.command == "rebuild":
+            return asyncio.run(_rebuild(args))
         return _info(args)
-    except (CliError, SeedError, ExportError, RiotApiError) as exc:
+    except (CliError, SeedError, ExportError, StaticDataError, RiotApiError) as exc:
         log.error("%s", exc)
         return 1
     except sqlite3.OperationalError as exc:
