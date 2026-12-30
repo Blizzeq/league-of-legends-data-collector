@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.1.0 - 2026-12-30
+
+### Added
+
+- Interactive HTML report, now the default of `report`. `--format xlsx` builds the workbook.
+- Win chance by minute and gold lead, and a cross-validated model of the state at 15:00. The
+  workbook has a new Leads sheet.
+- `minutes` table with gold, CS, XP, kills, turrets and monsters at every full minute.
+- `demo` command that simulates matches, to try everything without an API key.
+- `rebuild` command that derives all rows again from the JSON stored by `--keep-raw`.
+- Columns for the role quest item, Arena subteam and placement, surrenders, role preferences
+  and damage to epic monsters.
+- `--patch` accepts the announced number (26.24) as well as the one in the data (16.24).
+
+### Changed
+
+- Players are queued per platform, so one database can hold crawls of several servers.
+- Arena shares are computed within the subteam, and Arena games have no side or team rows.
+- Ban rates use only matches with a ban phase. Objective win rates use only Summoner's Rift.
+- PH2 and TH2 are rejected with a pointer to SG2, which replaced them.
+
+### Fixed
+
+- `report` failed with `ArrowNotImplementedError` when pyarrow was installed.
+- One match that Riot withholds (HTTP 403) was taken for a dead key and ended the crawl.
+- A match that kept failing could make `collect` loop forever, and a database error could
+  make it hang.
+- Matches skipped by one run's filters were never reconsidered by a run with wider filters,
+  and a deeper `--max-depth` did not continue from stored matches.
+- Rate limits were exceeded right after a restart, because usage reported by Riot was ignored.
+- An incomplete Data Dragon download left the item table empty after a later retry succeeded.
+- Mastery of a player who changed servers could be read from the old server.
+- Aborted games were stored as normal ones, and null timeline fields broke the transform.
+- `.env` values in quotes followed by a comment were read with the quotes.
+- An interrupted export could leave a truncated file in place of a good one.
+- Player names that look like formulas were written to Excel as formulas.
+
 ## 2.0.0 - 2026-10-12
 
 Rewrite of the 2025 scripts as an installable package with a command-line interface.
